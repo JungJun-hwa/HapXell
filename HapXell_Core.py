@@ -1,10 +1,12 @@
 """개선판 코어 (원본 보존).
 
-변경 이력: 입력·출력 파일의 내용 변경을 감지하고 다른 시트 수식과 제목, 시간 값을 보호한다.
+변경 이력: 검증 결과 그리드 UI용 구조화 필드(view_type, diff_payload)를 25종 검증 이슈 전체에 추가함.
+하단 검증 결과 영역이 줄글 대신 이슈별 맞춤 표/그리드(패턴 A~D)를 렌더링하도록 지원하며 기존 원문 필드를 유지한다.
+입력·출력 파일의 내용 변경을 감지하고 다른 시트 수식과 제목, 시간 값을 보호한다.
 일반 공용 문자열 시트는 미리보기에 필요한 문자열까지만 읽는다.
 검증한 시트별로 같은 열 조합의 유효 행을 재사용하며 파일 재검증 시 새로 계산한다.
 CSV와 Excel 저장 중 진행률은 256행마다 확인하고 마지막 행은 항상 표시한다.
-원본 선택 시 표본만 읽고 마지막 데이터 행은 전체 검증에서 계산한다.
+원본 선택 시 표본을 먼저 읽는다. 소형 원본은 검증과 공유하고 대용량 XLSX·XLSM·CSV는 행 번호만 별도로 분석한다.
 자동화 보안, 헤더/키/한계 검증, 셀별 숫자 서식, 변경 감지,
 취소 검사와 캐싱을 보강한다. 행 단위 XML 스캔·표시 형식 및 불변 스타일 캐시로 대용량 쓰기를 최적화한다. 비표준 XML은 정밀 스캔한다. 사용법: ExcelMerge_main_new.py를 실행한다.
 헤더가 비었거나 출처파일명 열이 충돌하면 수정 후 재검증해야 한다.
@@ -15,11 +17,21 @@ CSV 원본·제출 파일을 읽고 Excel 결과용 임시 템플릿을 구성�
 셀 값 비교에서도 같은 날짜를 동일하게 처리해 변경 경고를 피한다.
 UTF-16 BOM이 있는 CSV와 Excel 유니코드 텍스트의 탭 구분 값을 읽는다.
 숫자형 기준항목의 동등한 소수 표기를 경고와 함께 매칭하고 상하 병합의 숫자 표기 차이를 알린다.
+검증 취소 요청 후에는 다음 제출 파일 읽기를 시작하지 않는다. 원본 XML 스캔 중에도 취소를 확인한다.
+Excel 데이터 변환 중 취소는 현재 읽기가 끝난 후 반영된다.
+Excel COM 변환·저장을 공통 세션으로 정리하고, 새 인스턴스로 확인한 프로세스 핸들에만 종료 대기를 적용한다.
 """
 from __future__ import annotations
 
 import csv
+import gc
 import hashlib
+import json
+import logging
+import math
+import subprocess
+import sys
+import hapxell_scanner as scanner
 import importlib.util
 import os
 import posixpath
@@ -30,6 +42,7 @@ import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -65,11 +78,18 @@ EXCEL_MAX_COLUMNS = 16_384
 XLS_MAX_ROWS = 65_536
 XLS_MAX_COLUMNS = 256
 OUTPUT_SUFFIXES = (".xlsx", ".xls", ".xlsm", ".csv")
+_validation_cancel_event: ContextVar[threading.Event | None] = ContextVar(
+    "validation_cancel_event", default=None
+)
 
 
 def _check_cancel(cancel: threading.Event | None) -> None:
     if cancel is not None and cancel.is_set():
         raise InterruptedError("사용자가 작업을 취소했습니다.")
+
+
+def _check_active_validation_cancel() -> None:
+    _check_cancel(_validation_cancel_event.get())
 
 
 def _check_excel_limits(header_row: int, rows: int, columns: int) -> None:
@@ -193,37 +213,274 @@ def _left_key(values: Iterable[object], keys: tuple[str, ...], numeric_columns: 
     return tuple(parts)
 
 
-def _numeric_notation_samples(values: Iterable[object]) -> dict[str, str]:
-    samples: dict[str, str] = {}
-    for value in values:
-        if _decimal_number(value) is None:
+_PERCENT_TEXT = re.compile(r"[+-]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?%\Z")
+_FORMAT_STRIP_RE = re.compile(r'"[^"]*"|\[[^\]]*\]|\\.')
+
+
+def _is_percent_format(number_format: str | None) -> bool:
+    if not number_format or number_format == "General":
+        return False
+    return "%" in _FORMAT_STRIP_RE.sub("", number_format)
+
+
+def _number_format_category(number_format: str | None) -> str:
+    if not number_format or number_format == "General":
+        return "일반 숫자"
+    if _is_percent_format(number_format):
+        return "백분율"
+    if is_date_format(number_format):
+        return "날짜/시간"
+    return "일반 숫자"
+
+
+def _has_decimal_number_format(number_format: str | None) -> bool:
+    if not number_format or number_format == "General":
+        return False
+    if _is_percent_format(number_format) or is_date_format(number_format):
+        return False
+    return "." in _FORMAT_STRIP_RE.sub("", number_format)
+
+
+def _cell_format_category(number_format: str | None) -> str:
+    category = _number_format_category(number_format)
+    if category != "일반 숫자":
+        return category
+    return "소수 숫자" if _has_decimal_number_format(number_format) else "일반 숫자"
+
+
+def _format_percent_display(value: object) -> str:
+    number = _decimal_number(value)
+    if number is None:
+        return str(value).strip()
+    scaled = format(number * Decimal(100), "f")
+    if "." in scaled:
+        scaled = scaled.rstrip("0").rstrip(".")
+    if scaled == "-0":
+        scaled = "0"
+    return f"{scaled}%"
+
+
+def _column_format_and_notation_samples(
+    sheet: SheetData,
+    column: str,
+    col_idx: int,
+    header_row: int,
+    special_for_col: dict[int, str],
+) -> tuple[dict[str, str], dict[str, str]]:
+    category_samples: dict[str, str] = {}
+    notation_samples: dict[str, str] = {}
+    values = sheet.frame[column].tolist()
+    has_special = bool(special_for_col)
+    source_rows = sheet.source_row_numbers
+    data_start = header_row + 1
+    percent_re = _PERCENT_TEXT
+    decimal_re = _DECIMAL_TEXT
+    isfinite = math.isfinite
+
+    for row_pos, value in enumerate(values):
+        if value is None or value == "":
             continue
-        text = str(value).strip()
-        notation = "소수 표기" if "." in text or "e" in text.lower() else "정수 표기"
-        samples.setdefault(notation, text)
-        if len(samples) == 2:
+        vtype = type(value)
+        if vtype is str:
+            s = value.strip()
+            if not s:
+                continue
+            special_cat = (
+                special_for_col.get(source_rows[row_pos] if source_rows is not None else row_pos + data_start)
+                if has_special else None
+            )
+            if special_cat == "백분율":
+                if _decimal_number(s) is not None:
+                    if "백분율" not in category_samples:
+                        category_samples["백분율"] = _format_percent_display(s)
+            elif special_cat == "날짜/시간":
+                if "날짜/시간" not in category_samples:
+                    category_samples["날짜/시간"] = _format_preview_value(value)
+            elif percent_re.fullmatch(s):
+                if "백분율" not in category_samples:
+                    category_samples["백분율"] = s
+            elif decimal_re.fullmatch(s) and _decimal_number(s) is not None:
+                if "일반 숫자" not in category_samples:
+                    category_samples["일반 숫자"] = s
+                notation = (
+                    "소수 표기"
+                    if special_cat == "소수 숫자" or "." in s or "e" in s.lower()
+                    else "정수 표기"
+                )
+                if notation not in notation_samples:
+                    notation_samples[notation] = s
+        elif vtype is int:
+            special_cat = (
+                special_for_col.get(source_rows[row_pos] if source_rows is not None else row_pos + data_start)
+                if has_special else None
+            )
+            if special_cat == "백분율":
+                if "백분율" not in category_samples:
+                    category_samples["백분율"] = _format_percent_display(value)
+            elif special_cat == "날짜/시간":
+                if "날짜/시간" not in category_samples:
+                    category_samples["날짜/시간"] = _format_preview_value(value)
+            else:
+                notation = "소수 표기" if special_cat == "소수 숫자" else "정수 표기"
+                if "일반 숫자" not in category_samples or notation not in notation_samples:
+                    text = str(value)
+                    if "일반 숫자" not in category_samples:
+                        category_samples["일반 숫자"] = text
+                    if notation not in notation_samples:
+                        notation_samples[notation] = text
+        elif vtype is float:
+            if not isfinite(value):
+                continue
+            special_cat = (
+                special_for_col.get(source_rows[row_pos] if source_rows is not None else row_pos + data_start)
+                if has_special else None
+            )
+            if special_cat == "백분율":
+                if "백분율" not in category_samples:
+                    category_samples["백분율"] = _format_percent_display(value)
+            elif special_cat == "날짜/시간":
+                if "날짜/시간" not in category_samples:
+                    category_samples["날짜/시간"] = _format_preview_value(value)
+            else:
+                text = str(value)
+                if "일반 숫자" not in category_samples:
+                    category_samples["일반 숫자"] = text
+                notation = (
+                    "소수 표기"
+                    if special_cat == "소수 숫자" or "." in text or "e" in text.lower()
+                    else "정수 표기"
+                )
+                if notation not in notation_samples:
+                    notation_samples[notation] = text
+        else:
+            if is_blank(value):
+                continue
+            special_cat = (
+                special_for_col.get(source_rows[row_pos] if source_rows is not None else row_pos + data_start)
+                if has_special else None
+            )
+            if special_cat == "백분율" and _decimal_number(value) is not None:
+                if "백분율" not in category_samples:
+                    category_samples["백분율"] = _format_percent_display(value)
+            elif special_cat == "날짜/시간" or isinstance(value, (datetime, date)):
+                if "날짜/시간" not in category_samples:
+                    category_samples["날짜/시간"] = _format_preview_value(value)
+            elif _decimal_number(value) is not None:
+                text = str(value).strip()
+                if "일반 숫자" not in category_samples:
+                    category_samples["일반 숫자"] = text
+                notation = (
+                    "소수 표기"
+                    if special_cat == "소수 숫자" or "." in text or "e" in text.lower()
+                    else "정수 표기"
+                )
+                if notation not in notation_samples:
+                    notation_samples[notation] = text
+        if len(category_samples) == 3 and len(notation_samples) == 2:
             break
+    return category_samples, notation_samples
+
+
+def _prepare_union_base_format_samples(
+    base: SheetData,
+    header_row: int,
+    base_special: dict[tuple[int, int], str],
+) -> dict[str, tuple[dict[str, str], dict[str, str]]]:
+    base_by_col: dict[int, dict[int, str]] = {}
+    for (r, c), cat in base_special.items():
+        base_by_col.setdefault(c, {})[r] = cat
+    samples: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
+    for base_col_idx, column in enumerate(base.headers, start=1):
+        if column == SOURCE_COLUMN:
+            continue
+        samples[column] = _column_format_and_notation_samples(
+            base, column, base_col_idx, header_row, base_by_col.get(base_col_idx, {})
+        )
     return samples
 
 
-def _union_numeric_format_issues(file_name: str, base: SheetData, submitted: SheetData) -> list[ValidationIssue]:
+def _union_numeric_format_issues(
+    file_name: str,
+    base: SheetData,
+    submitted: SheetData,
+    *,
+    base_path: Path | None = None,
+    submitted_path: Path | None = None,
+    header_row: int = 1,
+    base_special: dict[tuple[int, int], str] | None = None,
+    submitted_stamp: FileStamp | None = None,
+    base_format_samples: dict[str, tuple[dict[str, str], dict[str, str]]] | None = None,
+    submitted_special: dict[tuple[int, int], str] | None = None,
+) -> list[ValidationIssue]:
+    if base_format_samples is None:
+        if base_special is None:
+            base_special = _special_cell_format_categories(base_path) if base_path is not None else {}
+        base_format_samples = _prepare_union_base_format_samples(base, header_row, base_special)
+    if submitted_special is None:
+        sub_special = (
+            _special_cell_format_categories(submitted_path, submitted_stamp)
+            if submitted_path is not None else {}
+        )
+    else:
+        sub_special = submitted_special
+    sub_by_col: dict[int, dict[int, str]] = {}
+    for (r, c), cat in sub_special.items():
+        sub_by_col.setdefault(c, {})[r] = cat
+
+    sub_col_indices = {header: idx + 1 for idx, header in enumerate(submitted.headers)}
     issues: list[ValidationIssue] = []
-    for column in base.headers:
+    for base_col_idx, column in enumerate(base.headers, start=1):
         if column == SOURCE_COLUMN or column not in submitted.frame.columns:
             continue
-        base_samples = _numeric_notation_samples(base.frame[column])
-        submitted_samples = _numeric_notation_samples(submitted.frame[column])
-        if not base_samples or not submitted_samples:
+        sub_col_idx = sub_col_indices.get(column, base_col_idx)
+        base_cats, base_notations = base_format_samples[column]
+        sub_cats, sub_notations = _column_format_and_notation_samples(
+            submitted, column, sub_col_idx, header_row, sub_by_col.get(sub_col_idx, {})
+        )
+        if base_cats and sub_cats:
+            new_cat = next((cat for cat in sub_cats if cat not in base_cats), None)
+            if new_cat is not None:
+                base_cat, base_val = next(iter(base_cats.items()))
+                sub_val = sub_cats[new_cat]
+                issues.append(ValidationIssue(
+                    "경고", file_name, "열의 숫자 표기 차이",
+                    f"{column}열: 원본 {base_cat} {base_val} / 제출 {new_cat} {sub_val}",
+                    "병합 시 값을 바꾸지 않고 그대로 추가합니다. 숫자 표기가 의도한 형식인지 확인하십시오.",
+                    sheet_name=submitted.sheet_name,
+                    view_type="value_diff",
+                    diff_payload={
+                        "columns": ["열", "원본 숫자 표기 예시", "제출 숫자 표기 예시"],
+                        "rows": [[f"{column}열", f"{base_cat} ({base_val})", f"{new_cat} ({sub_val})"]],
+                        "highlights": [(0, 2, "warning")],
+                        "total_count": 1,
+                        "shown_count": 1,
+                        "unit": "열",
+                        "group_key": "union_numeric_format",
+                    },
+                ))
+                continue
+        if not base_notations or not sub_notations:
             continue
-        new_notation = next((kind for kind in submitted_samples if kind not in base_samples), None)
+        new_notation = next((kind for kind in sub_notations if kind not in base_notations), None)
         if new_notation is None:
             continue
-        base_kind, base_value = next(iter(base_samples.items()))
+        base_kind, base_value = next(iter(base_notations.items()))
+        submitted_value = sub_notations[new_notation]
         issues.append(ValidationIssue(
             "경고", file_name, "열의 숫자 표기 차이",
-            f"{column}열: 원본 {base_kind} {base_value} / 제출 {new_notation} {submitted_samples[new_notation]}",
-            "상하 병합 시 값을 바꾸지 않고 그대로 추가합니다. 숫자 표기가 의도한 형식인지 확인하십시오.",
+            f"{column}열: 원본 {base_kind} {base_value} / 제출 {new_notation} {submitted_value}",
+            "병합 시 값을 바꾸지 않고 그대로 추가합니다. 숫자 표기가 의도한 형식인지 확인하십시오.",
             sheet_name=submitted.sheet_name,
+            view_type="value_diff",
+            diff_payload={
+                "columns": ["열", "원본 숫자 표기 예시", "제출 숫자 표기 예시"],
+                "rows": [[f"{column}열", f"{base_kind} ({base_value})", f"{new_notation} ({submitted_value})"]],
+                "highlights": [(0, 2, "warning")],
+                "total_count": 1,
+                "shown_count": 1,
+                "unit": "열",
+                "group_key": "union_numeric_format",
+            },
         ))
     return issues
 
@@ -303,12 +560,16 @@ class FileStamp:
 
 def file_stamp(path: Path) -> FileStamp:
     stat = path.stat()
+    hasher = hashlib.sha256()
     with path.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").digest()
+        while chunk := stream.read(2 * 1024 * 1024):
+            _check_active_validation_cancel()
+            hasher.update(chunk)
+    _check_active_validation_cancel()
     after = path.stat()
     if (stat.st_size, stat.st_mtime_ns, stat.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino):
         raise OSError(f"읽는 중 파일이 변경되었습니다: {path.name}")
-    return FileStamp(stat.st_size, stat.st_mtime_ns, digest)
+    return FileStamp(stat.st_size, stat.st_mtime_ns, hasher.digest())
 
 
 def destination_stamp(path):
@@ -351,6 +612,540 @@ class ValidationIssue:
     cell_address: str = ""
     expected_value: str = ""
     actual_value: str = ""
+    view_type: str = "text"
+    diff_payload: dict[str, object] | None = None
+
+
+_MAX_ISSUE_PREVIEW_ROWS = 5
+_MAX_ROW_PREVIEW_EXTRA_COLS = 3
+
+
+def _format_preview_value(value: object, *, blank_text: str = "") -> str:
+    if is_blank(value):
+        return blank_text
+    if isinstance(value, datetime) and value.time() == clock_time.min:
+        return value.date().isoformat()
+    return " ".join(str(value).split())
+
+
+def _excel_row_number(sheet: SheetData, row_pos: int, header_row: int) -> int:
+    if sheet.source_row_numbers is not None and 0 <= row_pos < len(sheet.source_row_numbers):
+        return sheet.source_row_numbers[row_pos]
+    return row_pos + header_row + 1
+
+
+def _summarize_positions(items: list[str], limit: int = 8) -> str:
+    if not items:
+        return ""
+    shown = ", ".join(items[:limit])
+    if len(items) > limit:
+        shown += f" 외 {len(items) - limit:,}건"
+    return shown
+
+
+def _build_header_align_payload(
+    base_headers: list[str],
+    base_col_indices: list[int],
+    submitted_headers: list[str],
+    header_row: int,
+    *,
+    highlight_missing: bool = False,
+    highlight_extra: bool = False,
+    highlight_keys: set[str] | None = None,
+) -> dict[str, object]:
+    sub_norm = [normalized_text(h) for h in submitted_headers]
+    sub_slots: dict[str, list[int]] = {}
+    for idx, norm in enumerate(sub_norm):
+        if norm:
+            sub_slots.setdefault(norm, []).append(idx)
+
+    # 1) Match expected base columns to submitted columns by normalized header name.
+    matched_sub_indices: set[int] = set()
+    entries: list[dict[str, object]] = []
+    sub_to_entry_pos: dict[int, int] = {}
+    for b_name, b_col in zip(base_headers, base_col_indices):
+        b_norm = normalized_text(b_name)
+        slots = sub_slots.get(b_norm)
+        s_idx = slots.pop(0) if slots else None
+        if s_idx is not None:
+            matched_sub_indices.add(s_idx)
+            sub_to_entry_pos[s_idx] = len(entries)
+        entries.append({
+            "kind": "matched" if s_idx is not None else "missing",
+            "base_col": b_col,
+            "base_name": b_name,
+            "sub_col": s_idx + 1 if s_idx is not None else None,
+            "sub_name": submitted_headers[s_idx] if s_idx is not None else None,
+        })
+
+    # 2) Insert extra submitted columns at their natural relative position.
+    extra_entries: list[tuple[int, dict[str, object]]] = []
+    last_matched_sub = -1
+    for s_idx, s_name in enumerate(submitted_headers):
+        if s_idx in matched_sub_indices:
+            last_matched_sub = s_idx
+            continue
+        if not normalized_text(s_name):
+            continue
+        insert_after = sub_to_entry_pos[last_matched_sub] if last_matched_sub in sub_to_entry_pos else -1
+        extra_entries.append((
+            insert_after,
+            {
+                "kind": "extra",
+                "base_col": None,
+                "base_name": None,
+                "sub_col": s_idx + 1,
+                "sub_name": s_name,
+            },
+        ))
+
+    ordered: list[dict[str, object]] = []
+    leading_extras = [entry for after, entry in extra_entries if after == -1]
+    ordered.extend(leading_extras)
+    for idx, entry in enumerate(entries):
+        ordered.append(entry)
+        ordered.extend(extra for after, extra in extra_entries if after == idx)
+
+    columns: list[str] = []
+    tooltips: list[str] = []
+    base_row: list[str] = []
+    sub_row: list[str] = []
+    highlights: list[tuple[int, int, str]] = []
+    problem_items: list[str] = []
+    first_problem_col: int | None = None
+
+    for col_idx, entry in enumerate(ordered):
+        kind = entry["kind"]
+        if kind == "matched":
+            b_col = int(entry["base_col"])  # type: ignore[arg-type]
+            s_col = int(entry["sub_col"])  # type: ignore[arg-type]
+            b_let = get_column_letter(b_col)
+            s_let = get_column_letter(s_col)
+            b_name = str(entry["base_name"] or "")
+            s_name = str(entry["sub_name"] or "")
+            if b_col == s_col:
+                columns.append(f"{b_let}{header_row}")
+                tooltips.append(f"{b_let}{header_row}: {b_name}")
+            else:
+                columns.append(f"원본 {b_let}{header_row}\n제출 {s_let}{header_row}")
+                tooltips.append(f"원본 {b_let}{header_row} ({b_name}) / 제출 {s_let}{header_row} ({s_name})")
+            base_row.append(b_name)
+            sub_row.append(s_name)
+        elif kind == "missing":
+            b_col = int(entry["base_col"])  # type: ignore[arg-type]
+            b_let = get_column_letter(b_col)
+            b_name = str(entry["base_name"] or "")
+            columns.append(f"원본 {b_let}{header_row}\n(제출 없음)")
+            tooltips.append(f"원본 {b_let}{header_row} ({b_name}) — 제출 파일에 없음")
+            base_row.append(b_name)
+            sub_row.append("(누락)")
+            should_highlight = highlight_missing or (highlight_keys is not None and b_name in highlight_keys)
+            if should_highlight:
+                highlights.append((0, col_idx, "error"))
+                highlights.append((1, col_idx, "error"))
+                problem_items.append(f"원본 {b_let}{header_row}({b_name})")
+                if first_problem_col is None:
+                    first_problem_col = col_idx
+            else:
+                highlights.append((1, col_idx, "muted"))
+        else:
+            s_col = int(entry["sub_col"])  # type: ignore[arg-type]
+            s_let = get_column_letter(s_col)
+            s_name = str(entry["sub_name"] or "")
+            columns.append(f"제출 {s_let}{header_row}\n(원본 없음)")
+            tooltips.append(f"제출 {s_let}{header_row} ({s_name}) — 원본 파일에 없음")
+            base_row.append("(없음)")
+            sub_row.append(s_name)
+            if highlight_extra:
+                highlights.append((0, col_idx, "error"))
+                highlights.append((1, col_idx, "error"))
+                problem_items.append(f"제출 {s_let}{header_row}({s_name})")
+                if first_problem_col is None:
+                    first_problem_col = col_idx
+            else:
+                highlights.append((0, col_idx, "muted"))
+
+    return {
+        "columns": columns,
+        "column_tooltips": tooltips,
+        "row_headers": ["원본", "제출"],
+        "rows": [base_row, sub_row],
+        "highlights": highlights,
+        "first_problem_col": first_problem_col,
+        "problem_summary": f"문제 열: {_summarize_positions(problem_items)}" if problem_items else "",
+    }
+
+
+def _build_header_pos_payload(
+    base_headers: list[str],
+    submitted_headers: list[str],
+    header_row: int,
+) -> dict[str, object]:
+    width = max(len(base_headers), len(submitted_headers))
+    columns: list[str] = []
+    tooltips: list[str] = []
+    base_row: list[str] = []
+    sub_row: list[str] = []
+    highlights: list[tuple[int, int, str]] = []
+    problem_items: list[str] = []
+    first_problem_col: int | None = None
+
+    for idx in range(width):
+        let = get_column_letter(idx + 1)
+        coord = f"{let}{header_row}"
+        b_val = base_headers[idx] if idx < len(base_headers) else "(없음)"
+        s_val = submitted_headers[idx] if idx < len(submitted_headers) else "(없음)"
+        columns.append(coord)
+        tooltips.append(f"{coord} — 원본: {b_val} / 제출: {s_val}")
+        base_row.append(b_val)
+        sub_row.append(s_val)
+        if normalized_text(b_val) != normalized_text(s_val):
+            highlights.append((0, idx, "error"))
+            highlights.append((1, idx, "error"))
+            problem_items.append(f"{coord}({b_val}↔{s_val})")
+            if first_problem_col is None:
+                first_problem_col = idx
+
+    return {
+        "columns": columns,
+        "column_tooltips": tooltips,
+        "row_headers": ["원본", "제출"],
+        "rows": [base_row, sub_row],
+        "highlights": highlights,
+        "first_problem_col": first_problem_col,
+        "problem_summary": f"순서 불일치 열: {_summarize_positions(problem_items)}" if problem_items else "",
+    }
+
+
+def _build_header_single_payload(
+    headers: list[str],
+    header_row: int,
+    row_label: str,
+    highlight_indices: set[int],
+    *,
+    blank_indices: set[int] | None = None,
+    tone: str = "error",
+    problem_summary: str = "",
+    extra_missing_labels: list[str] | None = None,
+    reference_headers: list[str] | None = None,
+) -> dict[str, object]:
+    blanks = blank_indices or set()
+    columns: list[str] = []
+    tooltips: list[str] = []
+    highlights: list[tuple[int, int, str]] = []
+    first_problem_col: int | None = None
+
+    if reference_headers is not None:
+        width = max(len(headers), len(reference_headers))
+        base_row: list[str] = []
+        target_row: list[str] = []
+        for idx in range(width):
+            coord = f"{get_column_letter(idx + 1)}{header_row}"
+            b_text = reference_headers[idx] if idx < len(reference_headers) else "(없음)"
+            if idx in blanks or (idx < len(headers) and not headers[idx]):
+                t_text = "(빈 헤더)"
+            elif idx < len(headers):
+                t_text = headers[idx]
+            else:
+                t_text = "(없음)"
+            columns.append(coord)
+            tooltips.append(f"{coord} — 원본: {b_text} / {row_label}: {t_text}")
+            base_row.append(b_text)
+            target_row.append(t_text)
+            if idx >= len(reference_headers):
+                highlights.append((0, idx, "muted"))
+            if idx in highlight_indices:
+                highlights.append((1, idx, tone))
+                if first_problem_col is None:
+                    first_problem_col = idx
+            elif idx >= len(headers):
+                highlights.append((1, idx, "muted"))
+        return {
+            "columns": columns,
+            "column_tooltips": tooltips,
+            "row_headers": ["원본", row_label],
+            "rows": [base_row, target_row],
+            "highlights": highlights,
+            "first_problem_col": first_problem_col,
+            "problem_summary": problem_summary,
+        }
+
+    row_values: list[str] = []
+    for idx, header in enumerate(headers):
+        coord = f"{get_column_letter(idx + 1)}{header_row}"
+        text = "(빈 헤더)" if idx in blanks or not header else header
+        columns.append(coord)
+        tooltips.append(f"{coord}: {text}")
+        row_values.append(text)
+        if idx in highlight_indices:
+            highlights.append((0, idx, tone))
+            if first_problem_col is None:
+                first_problem_col = idx
+
+    for label in extra_missing_labels or ():
+        col_idx = len(columns)
+        columns.append("(원본 없음)")
+        tooltips.append(f"선택한 기준 항목 '{label}'이(가) 원본 헤더에 없음")
+        row_values.append(label)
+        highlights.append((0, col_idx, "error"))
+        if first_problem_col is None:
+            first_problem_col = col_idx
+
+    return {
+        "columns": columns,
+        "column_tooltips": tooltips,
+        "row_headers": [row_label],
+        "rows": [row_values],
+        "highlights": highlights,
+        "first_problem_col": first_problem_col,
+        "problem_summary": problem_summary,
+    }
+
+
+def _build_title_diff_payload(
+    base_title_rows: list[list[object]],
+    submitted_title_rows: list[list[object]],
+) -> dict[str, object]:
+    base_comp = _comparable_title_rows(base_title_rows)
+    sub_comp = _comparable_title_rows(submitted_title_rows)
+    total_rows = max(len(base_comp), len(sub_comp))
+    diff_indices: list[int] = []
+    max_col = 0
+
+    for row_idx in range(total_rows):
+        b_c = base_comp[row_idx] if row_idx < len(base_comp) else []
+        s_c = sub_comp[row_idx] if row_idx < len(sub_comp) else []
+        if b_c != s_c:
+            diff_indices.append(row_idx)
+            max_col = max(max_col, len(b_c), len(s_c))
+
+    max_col = max(max_col, 1)
+    columns = [get_column_letter(c + 1) for c in range(max_col)]
+    row_headers: list[str] = []
+    rows: list[list[str]] = []
+    highlights: list[tuple[int, int, str]] = []
+    problem_items: list[str] = []
+    first_problem_col: int | None = None
+
+    for row_idx in diff_indices[:5]:
+        b_raw = base_title_rows[row_idx] if row_idx < len(base_title_rows) else []
+        s_raw = submitted_title_rows[row_idx] if row_idx < len(submitted_title_rows) else []
+        b_row_idx = len(rows)
+        s_row_idx = b_row_idx + 1
+        row_headers.append(f"{row_idx + 1}행 원본")
+        row_headers.append(f"{row_idx + 1}행 제출")
+        b_vals: list[str] = []
+        s_vals: list[str] = []
+        for c in range(max_col):
+            bv = b_raw[c] if c < len(b_raw) else None
+            sv = s_raw[c] if c < len(s_raw) else None
+            b_vals.append(_format_preview_value(bv))
+            s_vals.append(_format_preview_value(sv))
+            if normalized_text(bv) != normalized_text(sv):
+                highlights.append((b_row_idx, c, "warning"))
+                highlights.append((s_row_idx, c, "warning"))
+                problem_items.append(f"{get_column_letter(c + 1)}{row_idx + 1}")
+                if first_problem_col is None:
+                    first_problem_col = c
+        rows.append(b_vals)
+        rows.append(s_vals)
+
+    return {
+        "columns": columns,
+        "row_headers": row_headers,
+        "rows": rows,
+        "highlights": highlights,
+        "first_problem_col": first_problem_col,
+        "problem_summary": f"차이 셀: {_summarize_positions(problem_items)}" if problem_items else "",
+        "total_count": len(diff_indices),
+        "shown_count": min(len(diff_indices), 5),
+        "unit": "행",
+    }
+
+
+def _pick_representative_columns(
+    frame: pd.DataFrame,
+    row_positions: list[int],
+    key_columns: tuple[str, ...],
+    max_extra: int = _MAX_ROW_PREVIEW_EXTRA_COLS,
+) -> list[str]:
+    candidates = [col for col in frame.columns if col not in key_columns]
+    if not candidates or max_extra <= 0:
+        return []
+    populated: list[str] = []
+    remaining: list[str] = []
+    for col in candidates:
+        if any(not is_blank(frame.at[pos, col]) for pos in row_positions):
+            populated.append(col)
+        else:
+            remaining.append(col)
+    return (populated + remaining)[:max_extra]
+
+
+def _build_row_preview_payload(
+    frame: pd.DataFrame,
+    sheet: SheetData,
+    header_row: int,
+    row_positions: list[int],
+    key_columns: tuple[str, ...],
+    *,
+    total_count: int,
+    row_label_header: str = "제출 행",
+    highlight_key_mode: str = "all",
+    status_col_header: str = "",
+    status_value: str = "",
+    tone: str = "error",
+) -> dict[str, object]:
+    preview_positions = row_positions[:_MAX_ISSUE_PREVIEW_ROWS]
+    extra_cols = _pick_representative_columns(frame, preview_positions, key_columns)
+    columns = [row_label_header] + [f"{k} (기준)" for k in key_columns] + extra_cols
+    if status_col_header:
+        columns.append(status_col_header)
+
+    rows: list[list[str]] = []
+    highlights: list[tuple[int, int, str]] = []
+    for r_out, pos in enumerate(preview_positions):
+        excel_row = _excel_row_number(sheet, pos, header_row)
+        row_vals = [f"{excel_row:,}행"]
+        for k_idx, key_col in enumerate(key_columns):
+            val = frame.at[pos, key_col]
+            blank = is_blank(val)
+            row_vals.append("(비어 있음)" if blank else _format_preview_value(val))
+            if highlight_key_mode == "all" or (highlight_key_mode == "blank" and blank):
+                highlights.append((r_out, 1 + k_idx, tone))
+        for extra_col in extra_cols:
+            row_vals.append(_format_preview_value(frame.at[pos, extra_col]))
+        if status_col_header:
+            row_vals.append(status_value)
+            highlights.append((r_out, len(columns) - 1, tone))
+        rows.append(row_vals)
+
+    return {
+        "columns": columns,
+        "rows": rows,
+        "highlights": highlights,
+        "total_count": total_count,
+        "shown_count": len(rows),
+        "unit": "건",
+        "first_problem_col": 1 if key_columns else 0,
+    }
+
+
+def _build_already_merged_payload(
+    frame: pd.DataFrame,
+    sheet: SheetData,
+    header_row: int,
+    row_positions: list[int],
+    source_col_letter: str,
+    file_name: str,
+    *,
+    total_count: int,
+) -> dict[str, object]:
+    """원본의 출처파일명 헤더 셀 위치와 중복 파일명이 들어 있는 데이터 행 미리보기 그리드를 만든다."""
+    preview_positions = row_positions[:_MAX_ISSUE_PREVIEW_ROWS]
+    extra_cols = _pick_representative_columns(frame, preview_positions, (SOURCE_COLUMN,))
+    source_header = f"{SOURCE_COLUMN}\n({source_col_letter}{header_row})"
+    columns = ["원본 행"] + extra_cols + [source_header]
+    column_tooltips = ["원본 행"] + extra_cols + [f"원본 헤더 {source_col_letter}{header_row} ({SOURCE_COLUMN})"]
+
+    rows: list[list[str]] = []
+    highlights: list[tuple[int, int, str]] = []
+    source_col_idx = len(columns) - 1
+    for r_out, pos in enumerate(preview_positions):
+        excel_row = _excel_row_number(sheet, pos, header_row)
+        row_vals = [f"{excel_row:,}행"]
+        for extra_col in extra_cols:
+            row_vals.append(_format_preview_value(frame.at[pos, extra_col]))
+        row_vals.append(_format_preview_value(frame.at[pos, SOURCE_COLUMN]))
+        highlights.append((r_out, source_col_idx, "warning"))
+        rows.append(row_vals)
+
+    return {
+        "columns": columns,
+        "column_tooltips": column_tooltips,
+        "rows": rows,
+        "highlights": highlights,
+        "problem_summary": f"원본 {source_col_letter}{header_row}({SOURCE_COLUMN}) 열에 '{file_name}' 이미 있음",
+        "total_count": total_count,
+        "shown_count": len(rows),
+        "unit": "행",
+        "first_problem_col": source_col_idx,
+    }
+
+
+def _build_cross_file_conflict_payload(
+    all_keys: list[tuple[str, ...]],
+    component_conflicts: dict[tuple[str, ...], list[Path]],
+    sheets: dict[str, SheetData],
+    header_row: int,
+    key_columns: tuple[str, ...],
+    base_headers: list[str],
+    numeric_key_columns: frozenset[str],
+) -> dict[str, object]:
+    value_columns = [col for col in base_headers if col not in key_columns]
+    # Limit to top conflict keys (up to 10 preview rows, keeping at least 1 full conflict group).
+    target_keys = set(all_keys[:_MAX_ISSUE_PREVIEW_ROWS])
+    key_file_entries: dict[tuple[tuple[str, ...], str], list[tuple[int, str]]] = {}
+    involved_paths = {
+        path
+        for key in target_keys
+        for path in component_conflicts.get(key, ())
+    }
+    for path in involved_paths:
+        sheet = sheets.get(str(path.resolve()))
+        if sheet is None:
+            continue
+        active = sheet.frame.loc[sheet.active_rows(value_columns)]
+        if active.empty:
+            continue
+        key_cols_data = [active[k].tolist() for k in key_columns]
+        for idx, key_parts in zip(active.index, zip(*key_cols_data)):
+            norm_key = _left_key(key_parts, key_columns, numeric_key_columns)
+            if norm_key not in target_keys:
+                continue
+            excel_row = _excel_row_number(sheet, int(idx), header_row)
+            populated_pairs: list[str] = []
+            for col in value_columns:
+                val = sheet.frame.at[idx, col]
+                if not is_blank(val):
+                    populated_pairs.append(f"{col}={_format_preview_value(val)}")
+                    if len(populated_pairs) >= 3:
+                        break
+            summary = ", ".join(populated_pairs) if populated_pairs else "(입력값 없음)"
+            key_file_entries.setdefault((norm_key, path.name), []).append((excel_row, summary))
+
+    rows: list[list[str]] = []
+    highlights: list[tuple[int, int, str]] = []
+    shown_keys = 0
+    for key_val in all_keys[:_MAX_ISSUE_PREVIEW_ROWS]:
+        key_text = key_val[0] if len(key_columns) == 1 else display_composite_key(key_columns, key_val)
+        paths_for_key = sorted(dict.fromkeys(component_conflicts[key_val]), key=lambda p: p.name.casefold())
+        key_rows: list[list[str]] = []
+        for path in paths_for_key:
+            occurrences = key_file_entries.get((key_val, path.name))
+            if occurrences:
+                excel_row, summary = occurrences[0]
+                key_rows.append([key_text, path.name, f"{excel_row:,}행", summary])
+            else:
+                key_rows.append([key_text, path.name, "-", "-"])
+        if rows and len(rows) + len(key_rows) > _MAX_ISSUE_PREVIEW_ROWS:
+            break
+        for entry in key_rows:
+            r_idx = len(rows)
+            rows.append(entry)
+            highlights.append((r_idx, 0, "error"))
+            highlights.append((r_idx, 1, "error"))
+        shown_keys += 1
+
+    return {
+        "columns": ["중복 기준값", "충돌 파일명", "행", "주요 입력값"],
+        "rows": rows,
+        "highlights": highlights,
+        "total_count": len(all_keys),
+        "shown_count": shown_keys,
+        "unit": "건",
+        "max_col_width": 220,
+    }
 
 
 @dataclass
@@ -414,6 +1209,8 @@ class BaseInspection:
     headers: list[str]
     warning: str = ""
     recommended_keys: tuple[str, ...] = ()
+    stamp: FileStamp | None = None
+    isolated: bool = False
 
 
 @dataclass
@@ -497,6 +1294,120 @@ def result_path_for(base_path: Path, suffix: str = ".xlsx") -> Path:
     return base_path.parent / f"{RESULT_PREFIX}{base_path.stem}{suffix.lower()}"
 
 
+class _ExcelComSession:
+    """Manage only the Excel instance created by this session."""
+
+    def __init__(self) -> None:
+        self.excel = None
+        self._books: list[object] = []
+        self._process_handle = None
+        self.pid: int | None = None
+        self._may_quit = True
+        self._pythoncom = None
+        self._win32event = None
+        self._win32process = None
+
+    def __enter__(self) -> _ExcelComSession:
+        import pythoncom
+        import win32api
+        import win32con
+        import win32event
+        import win32process
+        import win32com.client
+
+        self._pythoncom = pythoncom
+        self._win32event = win32event
+        self._win32process = win32process
+        pythoncom.CoInitialize()
+        try:
+            try:
+                existing_pids = set(win32process.EnumProcesses())
+            except Exception:
+                existing_pids = None
+                logging.getLogger(__name__).warning(
+                    "기존 프로세스 목록을 확인하지 못해 강제 종료를 사용하지 않습니다.", exc_info=True
+                )
+            self.excel = win32com.client.DispatchEx("Excel.Application")
+            try:
+                _, pid = win32process.GetWindowThreadProcessId(self.excel.Hwnd)
+                if not pid:
+                    raise RuntimeError("Excel 창의 PID를 확인할 수 없습니다.")
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "Excel 인스턴스의 PID를 확인하지 못해 강제 종료를 사용하지 않습니다.", exc_info=True
+                )
+            else:
+                if existing_pids is not None and pid in existing_pids:
+                    self._may_quit = False
+                    raise RuntimeError("새 Excel 인스턴스를 확인하지 못했습니다. 기존 Excel은 종료하지 않습니다.")
+                if existing_pids is not None:
+                    try:
+                        self._process_handle = win32api.OpenProcess(
+                            win32con.SYNCHRONIZE | win32con.PROCESS_TERMINATE, False, pid
+                        )
+                        self.pid = pid
+                    except Exception:
+                        logging.getLogger(__name__).warning(
+                            "Excel 인스턴스의 프로세스 핸들을 확보하지 못했습니다.", exc_info=True
+                        )
+            self.excel.Visible = False
+            self.excel.DisplayAlerts = False
+            self.excel.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
+            self.excel.EnableEvents = False
+            return self
+        except BaseException:
+            self.__exit__(*sys.exc_info())
+            raise
+
+    def open_workbook(self, path: Path, **kwargs):
+        book = self.excel.Workbooks.Open(str(path.resolve()), **kwargs)
+        self._books.append(book)
+        return book
+
+    def close_workbook(self, book) -> None:
+        book.Close(SaveChanges=False)
+        self._books = [item for item in self._books if item is not book]
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        log = logging.getLogger(__name__)
+        try:
+            for book in reversed(self._books):
+                try:
+                    book.Close(SaveChanges=False)
+                except Exception:
+                    log.warning("Excel 통합 문서를 닫지 못했습니다.", exc_info=True)
+            book = None
+            self._books.clear()
+            excel = self.excel
+            self.excel = None
+            if excel is not None and self._may_quit:
+                try:
+                    excel.Quit()
+                except Exception:
+                    log.warning("Excel.Quit()에 실패했습니다.", exc_info=True)
+            excel = None
+            gc.collect()
+            handle = self._process_handle
+            if handle is not None:
+                try:
+                    state = self._win32event.WaitForSingleObject(handle, 2000)
+                    if state == self._win32event.WAIT_TIMEOUT:
+                        # The open handle still identifies this session's process,
+                        # even if Windows has reused its numeric PID elsewhere.
+                        self._win32process.TerminateProcess(handle, 1)
+                        if self._win32event.WaitForSingleObject(handle, 2000) != self._win32event.WAIT_OBJECT_0:
+                            log.warning("Excel 프로세스 종료를 확인하지 못했습니다 (PID %s).", self.pid)
+                    elif state != self._win32event.WAIT_OBJECT_0:
+                        log.warning("Excel 프로세스 종료 상태를 확인하지 못했습니다: %s", state)
+                except Exception:
+                    log.warning("Excel 프로세스를 정리하지 못했습니다 (PID %s).", self.pid, exc_info=True)
+                finally:
+                    handle.Close()
+                    self._process_handle = None
+        finally:
+            self._pythoncom.CoUninitialize()
+
+
 def _convert_xls_with_excel(source: Path, destination: Path) -> None:
     try:
         import pythoncom
@@ -507,38 +1418,22 @@ def _convert_xls_with_excel(source: Path, destination: Path) -> None:
             "파일을 .xlsx로 변환한 뒤 다시 시도하십시오."
         ) from exc
 
-    pythoncom.CoInitialize()
-    excel = None
-    workbook = None
     try:
-        excel = win32com.client.DispatchEx("Excel.Application")
-        excel.Visible = False
-        excel.DisplayAlerts = False
-        excel.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
-        excel.EnableEvents = False
-        workbook = excel.Workbooks.Open(
-            str(source.resolve()), UpdateLinks=0, ReadOnly=True, IgnoreReadOnlyRecommended=True
-        )
-        workbook.SaveAs(str(destination.resolve()), FileFormat=51)
-        workbook.Close(SaveChanges=False)
-        workbook = None
+        with _ExcelComSession() as session:
+            workbook = None
+            try:
+                workbook = session.open_workbook(
+                    source, UpdateLinks=0, ReadOnly=True, IgnoreReadOnlyRecommended=True
+                )
+                workbook.SaveAs(str(destination.resolve()), FileFormat=51)
+                session.close_workbook(workbook)
+            finally:
+                workbook = None
     except Exception as exc:
         raise RuntimeError(
             f".xls 파일을 .xlsx로 변환하지 못했습니다: {source.name}. "
             "Microsoft Excel 설치 여부와 파일 상태를 확인하십시오."
         ) from exc
-    finally:
-        if workbook is not None:
-            try:
-                workbook.Close(SaveChanges=False)
-            except Exception:
-                pass
-        if excel is not None:
-            try:
-                excel.Quit()
-            except Exception:
-                pass
-        pythoncom.CoUninitialize()
 
 
 @contextmanager
@@ -590,6 +1485,7 @@ class WorksheetScan:
     error_values: dict[tuple[int, int], ExcelCellError]
     fast_scanned: bool = False
     cell_style_ids: dict[tuple[int, int], int] | None = None
+    uncached_formula_count: int = 0
 
     @property
     def has_large_xml_with_small_data_range(self) -> bool:
@@ -625,6 +1521,7 @@ def _try_fast_scan_worksheet(archive: zipfile.ZipFile, worksheet_part: str, xml_
     first_chunk = True
     with archive.open(worksheet_part) as worksheet_xml:
         while chunk := worksheet_xml.read(256 * 1024):
+            _check_active_validation_cancel()
             if first_chunk:
                 first_chunk = False
                 if chunk.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in chunk[:200]:
@@ -738,6 +1635,7 @@ def _scan_first_worksheet_cached(
     max_row = max_column = meaningful_row_count = 0
     merged_ranges: list[str] = []
     uncached_formulas: list[str] = []
+    uncached_formula_count = 0
     trailing_styles: dict[tuple[str, str], str] = {}
     error_values: dict[tuple[int, int], ExcelCellError] = {}
     prefix = f"{_SPREADSHEET_NS}}}"
@@ -799,7 +1697,7 @@ def _scan_first_worksheet_cached(
 
     def end_element(tag: str) -> None:
         nonlocal coordinate, in_inline, max_row, max_column, row_has_value
-        nonlocal meaningful_row_count
+        nonlocal meaningful_row_count, uncached_formula_count
         if tag == cell_tag and coordinate:
             if has_formula or has_value or has_inline_text:
                 row_index, column_index = coordinate_to_tuple(coordinate)
@@ -811,9 +1709,10 @@ def _scan_first_worksheet_cached(
                 if (
                     has_formula and not has_value
                     and not (cell_type == "str" and value_present)
-                    and len(uncached_formulas) < _MAX_REPORTED_FORMULA_CELLS
                 ):
-                    uncached_formulas.append(coordinate)
+                    uncached_formula_count += 1
+                    if len(uncached_formulas) < _MAX_REPORTED_FORMULA_CELLS:
+                        uncached_formulas.append(coordinate)
             elif style_id and style_id != "0" and not row_has_value:
                 column = coordinate.rstrip("0123456789")
                 trailing_styles.setdefault((column, style_id), coordinate)
@@ -839,6 +1738,7 @@ def _scan_first_worksheet_cached(
         with archive.open(worksheet_part) as worksheet_xml:
             try:
                 while chunk := worksheet_xml.read(256 * 1024):
+                    _check_active_validation_cancel()
                     parser.Parse(chunk, False)
                 parser.Parse(b"", True)
             finally:
@@ -850,6 +1750,7 @@ def _scan_first_worksheet_cached(
         max_row, max_column, meaningful_row_count, tuple(uncached_formulas),
         xml_size, trailing_styles, tuple(merged_ranges), error_values,
         cell_style_ids=cell_style_ids,
+        uncached_formula_count=uncached_formula_count,
     )
 
 
@@ -877,7 +1778,11 @@ def _read_csv_sheet(path: Path, nrows: int | None = None) -> tuple[pd.DataFrame,
                         delimiter = "\t"
                 reader = csv.reader(stream, delimiter=delimiter, strict=True)
                 try:
-                    rows = list(islice(reader, nrows))
+                    rows = []
+                    for index, row in enumerate(islice(reader, nrows)):
+                        if index % 4096 == 0:
+                            _check_active_validation_cancel()
+                        rows.append(row)
                 except csv.Error as exc:
                     raise ValueError(f"CSV 형식 오류 ({reader.line_num}행): {exc}") from exc
             width = max((len(row) for row in rows), default=0)
@@ -899,6 +1804,7 @@ def _read_raw_sheet_uncached(
             return _read_raw_sheet_with_name(converted, nrows)
 
     scan = _scan_first_worksheet(path) if suffix in {".xlsx", ".xlsm"} else None
+    _check_active_validation_cancel()
     row_limit = nrows
     if scan is not None:
         row_limit = scan.max_row if nrows is None else min(nrows, scan.max_row)
@@ -923,6 +1829,7 @@ def _read_raw_sheet_uncached(
             excel_file, sheet_name=0, header=None, dtype=object,
             nrows=row_limit, usecols=usecols, na_filter=False,
         )
+    _check_active_validation_cancel()
     if scan is not None and not scan.fast_scanned:
         frame = frame.iloc[:, :scan.max_column]
     if errors:
@@ -939,9 +1846,12 @@ def _raw_sheet_cached(path: str, stamp: FileStamp, nrows: int | None):
     return _read_raw_sheet_uncached(Path(path), nrows)
 
 
-def _read_raw_sheet_with_name(path: Path, nrows: int | None = None):
-    raw, name = _raw_sheet_cached(str(path.resolve()), file_stamp(path), nrows)
-    return raw.copy(deep=True), name
+def _read_raw_sheet_with_name(
+    path: Path, nrows: int | None = None, *, readonly=False, stamp: FileStamp | None = None
+):
+    resolved_stamp = stamp if stamp is not None else file_stamp(path)
+    raw, name = _raw_sheet_cached(str(path.resolve()), resolved_stamp, nrows)
+    return (raw if readonly else raw.copy(deep=True)), name
 
 
 def _read_raw_sheet(path: Path, nrows: int | None = None) -> pd.DataFrame:
@@ -1123,12 +2033,10 @@ def infer_key_headers(
 
 
 def _shared_string_preview(path: Path, limit: int) -> pd.DataFrame | None:
-    """Fast path for dense, plain shared-string rows in standard Excel files."""
+    """Read only sampled rows for plain inline or shared strings, even without dimension."""
     ns = f"{{{_SPREADSHEET_NS}}}"
     strings = "xl/sharedStrings.xml"
     with zipfile.ZipFile(path) as archive:
-        if strings not in archive.namelist():
-            return None
         part = _first_worksheet_part(archive)
         if not part.startswith("xl/worksheets/"):
             return None
@@ -1143,9 +2051,17 @@ def _shared_string_preview(path: Path, limit: int) -> pd.DataFrame | None:
                     return None
                 refs = []
                 for column, cell in enumerate(row, 1):
-                    if (cell.tag != ns + "c" or cell.get("t") != "s"
+                    if (cell.tag != ns + "c"
                             or cell.get("r") != f"{get_column_letter(column)}{number}"
-                            or len(cell) != 1 or cell[0].tag != ns + "v"):
+                            or len(cell) != 1):
+                        return None
+                    if cell.get("t") == "inlineStr" and cell[0].tag == ns + "is":
+                        inline = cell[0]
+                        if len(inline) != 1 or inline[0].tag != ns + "t" or len(inline[0]):
+                            return None
+                        refs.append(inline[0].text)
+                        continue
+                    if cell.get("t") != "s" or cell[0].tag != ns + "v":
                         return None
                     index = int(cell[0].text or "-1")
                     if not 0 <= index < 100_000:
@@ -1158,6 +2074,8 @@ def _shared_string_preview(path: Path, limit: int) -> pd.DataFrame | None:
                     break
         if not rows:
             return None
+        if not needed:
+            return pd.DataFrame(rows, dtype=object)
         values = {}
         with archive.open(strings) as stream:
             index = 0
@@ -1172,7 +2090,7 @@ def _shared_string_preview(path: Path, limit: int) -> pd.DataFrame | None:
                         return None
                     values[index] = text
                     if len(values) == len(needed):
-                        return pd.DataFrame([[values[i] for i in r] for r in rows], dtype=object)
+                        return pd.DataFrame([[values.get(i, i) for i in r] for r in rows], dtype=object)
                 item.clear()
                 index += 1
     return None
@@ -1196,14 +2114,17 @@ def _preview_rows(path: Path, stamp: FileStamp, limit: int) -> pd.DataFrame:
                 book.close()
     else:
         raw, _ = _read_raw_sheet_uncached(path, nrows=limit)
-    if file_stamp(path) != stamp:
+    # The scan checks the full digest again before publishing the last row.
+    stat = path.stat()
+    if (stat.st_size, stat.st_mtime_ns) != (stamp.size, stamp.mtime_ns):
         raise ValueError("헤더를 읽는 중 원본 파일이 변경되었습니다. 다시 선택하십시오.")
     return raw
 
 
 def inspect_base(path: Path, forced_header_row: int | None = None, *, recommend_keys: bool = True) -> BaseInspection:
     path = path.resolve()
-    raw = _preview_rows(path, file_stamp(path), 205 if recommend_keys else 5)
+    stamp = file_stamp(path)
+    raw = _preview_rows(path, stamp, 205 if recommend_keys else 5)
     if raw.empty:
         raise ValueError("첫 번째 시트에 읽을 수 있는 셀이 없습니다.")
 
@@ -1228,6 +2149,7 @@ def inspect_base(path: Path, forced_header_row: int | None = None, *, recommend_
             row,
             headers,
             recommended_keys=infer_key_headers(raw, row, headers) if recommend_keys else (),
+            stamp=stamp,
         )
 
     if not candidates:
@@ -1258,6 +2180,7 @@ def inspect_base(path: Path, forced_header_row: int | None = None, *, recommend_
         headers,
         warning,
         infer_key_headers(raw, best[1], headers) if recommend_keys else (),
+        stamp=stamp,
     )
 
 
@@ -1266,14 +2189,18 @@ def load_sheet(
     header_row: int,
     canonical_headers: list[str] | None = None,
     sparse_data_rows: bool = False,
+    nrows: int | None = None,
+    stamp: FileStamp | None = None,
 ) -> SheetData:
     scan = (
         _scan_first_worksheet(path)
-        if path.suffix.lower() in {".xlsx", ".xlsm"}
+        if nrows is None and path.suffix.lower() in {".xlsx", ".xlsm"}
         else None
     )
+    _check_active_validation_cancel()
     use_sparse_rows = bool(
-        sparse_data_rows
+        nrows is None
+        and sparse_data_rows
         and scan is not None
         and _is_sparse_row_candidate(scan, header_row)
     )
@@ -1284,9 +2211,10 @@ def load_sheet(
             source_row_numbers = tuple(raw.index[header_row:])
         except Exception:
             # 특수한 OOXML 구조를 만나면 속도보다 기존 결과 보존을 우선한다.
-            raw, sheet_name = _read_raw_sheet_with_name(path)
+            raw, sheet_name = _read_raw_sheet_with_name(path, nrows=nrows, readonly=True, stamp=stamp)
     else:
-        raw, sheet_name = _read_raw_sheet_with_name(path)
+        raw, sheet_name = _read_raw_sheet_with_name(path, nrows=nrows, readonly=True, stamp=stamp)
+    _check_active_validation_cancel()
     if raw.empty or len(raw.index) < header_row:
         raise ValueError(f"첫 번째 시트의 {header_row}행을 헤더로 읽을 수 없습니다.")
     header_values = raw.iloc[header_row - 1].tolist()
@@ -1328,6 +2256,7 @@ def load_sheet(
 
 
 def _merged_cell_ranges(path: Path) -> tuple[str, ...]:
+    _check_active_validation_cancel()
     if path.suffix.lower() == ".csv":
         return ()
     if path.suffix.lower() != ".xls":
@@ -1372,15 +2301,71 @@ def _merged_cell_issues(
             "표시된 범위의 셀 병합을 해제하고 각 셀에 필요한 값을 입력한 뒤 다시 검증하십시오.",
             sheet_name=sheet.sheet_name,
             cell_address=ref,
+            view_type="cell_list",
+            diff_payload={
+                "columns": ["시트", "병합 범위", "상태"],
+                "rows": [[sheet.sheet_name, ref, "셀 병합됨"]],
+                "highlights": [(0, 1, "error"), (0, 2, "error")],
+                "total_count": 1,
+                "shown_count": 1,
+                "unit": "건",
+                "group_key": "merged_cells",
+            },
         )
 
 
-def _uncached_formula_cells(path: Path, limit: int = 20) -> list[str]:
+def _uncached_formula_summary(path: Path, limit: int = 20) -> tuple[list[str], int]:
+    """미계산 수식 셀의 대표 좌표 목록과 전체 건수를 함께 반환한다."""
+    _check_active_validation_cancel()
     if path.suffix.lower() in {".xls", ".csv"}:
-        return []
+        return [], 0
     with xlsx_compatible_path(path) as readable:
         scan = _scan_first_worksheet(readable)
-    return list(scan.uncached_formula_cells[:limit])
+    cells = list(scan.uncached_formula_cells[:limit])
+    total = max(scan.uncached_formula_count, len(scan.uncached_formula_cells))
+    return cells, total
+
+
+def _uncached_formula_cells(path: Path, limit: int = 20) -> list[str]:
+    cells, _ = _uncached_formula_summary(path, limit=limit)
+    return cells
+
+
+def _build_uncached_formula_issue(
+    file_name: str,
+    sheet_name: str,
+    missing_formula: list[str],
+    total_count: int,
+) -> ValidationIssue:
+    formula_rows = [
+        [sheet_name, coord, "계산 결과 없음"]
+        for coord in missing_formula[:_MAX_ISSUE_PREVIEW_ROWS]
+    ]
+    coord_text = ", ".join(missing_formula)
+    if total_count > len(missing_formula):
+        coord_text = f"{coord_text} 외 {total_count - len(missing_formula):,}셀"
+    return ValidationIssue(
+        "오류", file_name, "수식 계산 결과 없음",
+        coord_text,
+        "Excel에서 수식을 다시 계산하고 저장한 뒤 재시도하십시오.",
+        sheet_name=sheet_name,
+        cell_address=coord_text,
+        expected_value="저장된 수식 계산 결과",
+        actual_value="계산 결과 없음",
+        view_type="cell_list",
+        diff_payload={
+            "columns": ["시트", "셀 좌표", "상태"],
+            "rows": formula_rows,
+            "highlights": [
+                (r_idx, col_idx, "error")
+                for r_idx in range(len(formula_rows))
+                for col_idx in (1, 2)
+            ],
+            "total_count": total_count,
+            "shown_count": len(formula_rows),
+            "unit": "셀",
+        },
+    )
 
 
 def _duplicate_values(values: list[object]) -> set[object]:
@@ -1427,6 +2412,7 @@ class BaseInspectionWorker(QObject):
             if self._cancel.is_set():
                 raise InterruptedError("사용자가 작업을 취소했습니다.")
             inspection = inspect_base(self.path, self.forced_header_row, recommend_keys=self.recommend_keys)
+            inspection.isolated = scanner.is_large(self.path)
             if self._cancel.is_set():
                 raise InterruptedError("사용자가 작업을 취소했습니다.")
             self.completed.emit(inspection)
@@ -1437,6 +2423,106 @@ class BaseInspectionWorker(QObject):
             self.failed.emit(str(exc))
         finally:
             self.finished.emit()
+
+
+def _base_rows(sheet, header, mode):
+    columns = [h for h in sheet.headers if h != SOURCE_COLUMN] if mode == "union" else None
+    active = sheet.active_rows(columns)
+    count = int(active.sum())
+    if mode == "union" and SOURCE_COLUMN in sheet.headers:
+        active = active | sheet.active_rows([SOURCE_COLUMN])
+    last = header + len(active) - int(active.iloc[::-1].argmax()) if active.any() else None
+    return columns, count, last
+
+
+# 원본을 바꿔도 여러 대용량 파일을 동시에 적재하지 않는다.
+_base_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="base-preview")
+
+
+def _last_from_tail(sheet, header):
+    for stop in range(len(sheet.frame), 0, -256):
+        _check_active_validation_cancel()
+        mask = active_row_mask(sheet.frame.iloc[max(0, stop - 256):stop])
+        if mask.any():
+            return header + stop - int(mask.iloc[::-1].argmax())
+    return None
+
+
+class BaseAnalysis:
+    """표본 분석 뒤 원본을 미리 읽고, 검증 작업과 동일한 읽기 결과를 공유한다."""
+    def __init__(self, path, header, mode, *, isolated=False, stamp=None):
+        self.path, self.header, self.mode = path, header, mode
+        self.isolated = isolated
+        self.stamp = stamp
+        self.stopped = threading.Event()
+        self.future = _base_pool.submit(self._read)
+
+    def cancel(self):
+        self.stopped.set()
+        self.future.cancel()
+
+    def _isolated_read(self, stamp):
+        # One private result file also works with a windowed PyInstaller executable.
+        command = [sys.executable]
+        if getattr(sys, "frozen", False):
+            command.append("--hapxell-scan")
+        else:
+            command.append(str(Path(scanner.__file__).resolve()))
+        flags = 0
+        if os.name == "nt":
+            flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
+        with tempfile.TemporaryDirectory(prefix="hapxell_rows_") as directory:
+            result = Path(directory) / "row.json"
+            command.extend([str(self.path.resolve()), str(self.header), str(result)])
+            _check_active_validation_cancel()
+            with subprocess.Popen(command, creationflags=flags, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+                try:
+                    while child.poll() is None:
+                        if self.stopped.wait(.025):
+                            _check_active_validation_cancel()
+                finally:
+                    if child.poll() is None:
+                        child.terminate()
+                        child.wait()
+                if child.returncode:
+                    raise ValueError("원본 행 분석 실패")
+            digest, last = json.loads(result.read_text(encoding="ascii"))
+            stat = self.path.stat()
+            if (digest, stat.st_size, stat.st_mtime_ns) != (stamp.digest.hex(), stamp.size, stamp.mtime_ns):
+                raise ValueError("분석 중 원본 파일이 변경되었습니다.")
+            return stamp, None, last
+
+    def _read(self):
+        token = _validation_cancel_event.set(self.stopped)
+        try:
+            _check_active_validation_cancel()
+            stamp = self.stamp or file_stamp(self.path)
+            if self.isolated:
+                return self._isolated_read(stamp)
+            sheet = load_sheet(self.path, self.header)
+            _check_active_validation_cancel()
+            last = _last_from_tail(sheet, self.header)
+            _check_active_validation_cancel()
+            if file_stamp(self.path) != stamp:
+                raise ValueError("분석 중 원본 파일이 변경되었습니다.")
+            return stamp, sheet, last
+        finally:
+            _validation_cancel_event.reset(token)
+
+    def reuse(self, path, header, stamp, cancel):
+        if self.isolated:
+            self.cancel()
+        if (path, header) != (self.path, self.header):
+            return None
+        while not self.future.done():
+            if cancel.wait(0.05):
+                _check_cancel(cancel)
+        _check_cancel(cancel)
+        if self.stopped.is_set() or self.future.cancelled() or self.future.exception():
+            return None
+        original, sheet, _ = self.future.result()
+        return sheet if stamp == original else None
 
 
 class ValidationWorker(QObject):
@@ -1453,8 +2539,10 @@ class ValidationWorker(QObject):
         header_row: int,
         key: str | list[str] | tuple[str, ...] | None,
         output_suffix: str = ".xlsx",
+        analysis: BaseAnalysis | None = None,
     ):
         super().__init__()
+        self.analysis = analysis
         self.mode = mode
         self.base_path = base_path
         self.files = files
@@ -1474,6 +2562,7 @@ class ValidationWorker(QObject):
     @Slot()
     def run(self) -> None:
         started = time.perf_counter()
+        token = _validation_cancel_event.set(self._cancel)
         try:
             result = self._validate(started)
             self.completed.emit(result)
@@ -1486,6 +2575,13 @@ class ValidationWorker(QObject):
             self.finished.emit()
 
     def _validate(self, started: float) -> ValidationResult:
+        token = _validation_cancel_event.set(self._cancel)
+        try:
+            return self._validate_impl(started)
+        finally:
+            _validation_cancel_event.reset(token)
+
+    def _validate_impl(self, started: float) -> ValidationResult:
         issues: list[ValidationIssue] = []
         sheets: dict[str, SheetData] = {}
         file_results: dict[str, FileValidation] = {
@@ -1499,7 +2595,13 @@ class ValidationWorker(QObject):
         base_sheet: SheetData | None = None
         base_ok = True
         try:
-            base_sheet = load_sheet(self.base_path, self.header_row)
+            if self.analysis is not None:
+                base_sheet = self.analysis.reuse(
+                    self.base_path, self.header_row, stamps[str(self.base_path.resolve())], self._cancel
+                )
+            if base_sheet is None:
+                base_sheet = load_sheet(self.base_path, self.header_row, stamp=stamps[str(self.base_path.resolve())])
+            self._check_cancel()
             self.progress.emit(-1, "원본 데이터 검증 중…")
             base_merges = _merged_cell_ranges(self.base_path)
             has_source_column = SOURCE_COLUMN in base_sheet.headers
@@ -1512,36 +2614,50 @@ class ValidationWorker(QObject):
                 self.header_row, base_last_row, output_width,
             ))
             base_errors = self._validate_headers(
-                self.base_path.name, base_sheet, self.header_row
+                self.base_path.name, base_sheet, self.header_row, row_label="원본"
             )
             issues.extend(base_errors)
-            data_columns = [h for h in base_sheet.headers if h != SOURCE_COLUMN] if self.mode == "union" else None
-            active = base_sheet.active_rows(data_columns)
-            base_data_rows = int(active.sum())
-            if self.mode == "union" and has_source_column:
-                active = active | base_sheet.active_rows([SOURCE_COLUMN])
-            last_data_row = self.header_row + len(active) - int(active.iloc[::-1].argmax()) if active.any() else None
+            data_columns, base_data_rows, last_data_row = _base_rows(base_sheet, self.header_row, self.mode)
             if self.mode == "union" and has_source_column and base_sheet.headers[-1] != SOURCE_COLUMN:
-                issues.append(ValidationIssue("오류", self.base_path.name, "출처 열 위치",
-                                              f"{SOURCE_COLUMN} 열을 마지막 열로 옮기십시오."))
-            missing_formula = _uncached_formula_cells(self.base_path)
-            if missing_formula:
+                source_indices = {i for i, h in enumerate(base_sheet.headers) if h == SOURCE_COLUMN}
+                last_index = len(base_sheet.headers) - 1
+                src_cells = ", ".join(
+                    f"{get_column_letter(i + 1)}{self.header_row}" for i in sorted(source_indices)
+                )
+                last_cell = f"{get_column_letter(last_index + 1)}{self.header_row}"
                 issues.append(ValidationIssue(
-                    "오류", self.base_path.name, "수식 계산 결과 없음",
-                    ", ".join(missing_formula),
-                    "Excel에서 수식을 다시 계산하고 저장한 뒤 재시도하십시오.",
+                    "오류", self.base_path.name, "출처 열 위치",
+                    f"{SOURCE_COLUMN} 열을 마지막 열로 옮기십시오.",
+                    f"{SOURCE_COLUMN} 열을 마지막 열로 옮기십시오.",
                     sheet_name=base_sheet.sheet_name,
-                    cell_address=", ".join(missing_formula),
-                    expected_value="저장된 수식 계산 결과",
-                    actual_value="계산 결과 없음",
+                    cell_address=src_cells,
+                    view_type="header_single",
+                    diff_payload=_build_header_single_payload(
+                        base_sheet.headers,
+                        self.header_row,
+                        "원본",
+                        source_indices | {last_index},
+                        problem_summary=f"현재 위치: {src_cells} → 마지막 열({last_cell})로 이동 필요",
+                    ),
+                ))
+            missing_formula, missing_formula_total = _uncached_formula_summary(self.base_path)
+            if missing_formula:
+                issues.append(_build_uncached_formula_issue(
+                    self.base_path.name,
+                    base_sheet.sheet_name,
+                    missing_formula,
+                    missing_formula_total,
                 ))
             base_ok = not any(issue.severity == "오류" and issue.file_name == self.base_path.name for issue in issues)
+        except InterruptedError:
+            raise
         except Exception as exc:
             base_ok = False
             issues.append(ValidationIssue(
                 "오류", self.base_path.name, "원본 파일 읽기", str(exc),
                 "파일이 손상되었거나 암호화되었는지 확인한 뒤 다시 시도하십시오.",
                 actual_value=str(exc),
+                view_type="text",
             ))
 
         if not base_ok or base_sheet is None:
@@ -1553,19 +2669,22 @@ class ValidationWorker(QObject):
 
         base_norm = base_sheet.normalized_headers
         base_headers = base_sheet.headers
-        existing_sources = (
-            {normalized_text(value) for value in base_sheet.frame.loc[
-                base_sheet.active_rows(data_columns),
-                SOURCE_COLUMN,
-            ]
-             if not is_blank(value)}
-            if self.mode == "union" and SOURCE_COLUMN in base_headers else set()
-        )
+        existing_source_positions: dict[str, list[int]] = {}
+        if self.mode == "union" and SOURCE_COLUMN in base_headers:
+            active_mask = base_sheet.active_rows(data_columns)
+            for pos in base_sheet.frame.index[active_mask]:
+                value = base_sheet.frame.at[pos, SOURCE_COLUMN]
+                if not is_blank(value):
+                    existing_source_positions.setdefault(normalized_text(value), []).append(int(pos))
         missing_keys = [key for key in self.key if key not in base_headers]
         if self.mode == "left" and (not self.key or missing_keys):
             detail = (
                 f"원본 파일에 없는 열: {', '.join(missing_keys)}"
                 if missing_keys else "기준 항목을 하나 이상 선택해야 합니다."
+            )
+            key_problem = (
+                f"원본에 없는 기준 항목: {', '.join(missing_keys)}"
+                if missing_keys else "기준 항목이 선택되지 않았습니다."
             )
             issues.append(ValidationIssue(
                 "오류", self.base_path.name, "기준 항목", detail,
@@ -1573,12 +2692,33 @@ class ValidationWorker(QObject):
                 sheet_name=base_sheet.sheet_name,
                 expected_value=", ".join(self.key) or "기준 항목 1개 이상",
                 actual_value=", ".join(base_headers),
+                view_type="header_single",
+                diff_payload=_build_header_single_payload(
+                    base_headers,
+                    self.header_row,
+                    "원본",
+                    set() if missing_keys else set(range(len(base_headers))),
+                    problem_summary=key_problem,
+                    extra_missing_labels=missing_keys,
+                ),
             ))
             base_ok = False
 
         if self.mode == "left" and not [h for h in base_headers if h not in self.key]:
-            issues.append(ValidationIssue("오류", self.base_path.name, "값 열 없음",
-                                          "전체 열이 기준 항목입니다. 값을 입력할 열을 하나 이상 남기십시오."))
+            issues.append(ValidationIssue(
+                "오류", self.base_path.name, "값 열 없음",
+                "전체 열이 기준 항목입니다. 값을 입력할 열을 하나 이상 남기십시오.",
+                "전체 열이 기준 항목입니다. 값을 입력할 열을 하나 이상 남기십시오.",
+                sheet_name=base_sheet.sheet_name,
+                view_type="header_single",
+                diff_payload=_build_header_single_payload(
+                    base_headers,
+                    self.header_row,
+                    "원본",
+                    set(range(len(base_headers))),
+                    problem_summary="전체 열이 기준 항목으로 선택됨 (값 열 0개)",
+                ),
+            ))
             base_ok = False
 
         base_key_set: set[tuple[str, ...]] = set()
@@ -1592,6 +2732,12 @@ class ValidationWorker(QObject):
             valid_keys = [value for value in raw_keys if value is not None]
             duplicates = _duplicate_values(valid_keys)
             if blank_count:
+                blank_positions: list[int] = []
+                for pos, value in enumerate(raw_keys):
+                    if value is None:
+                        blank_positions.append(pos)
+                        if len(blank_positions) >= _MAX_ISSUE_PREVIEW_ROWS:
+                            break
                 issues.append(ValidationIssue(
                     "오류", self.base_path.name, "빈 식별값",
                     f"원본 파일에 빈 식별값이 {blank_count:,}건 있습니다.",
@@ -1600,12 +2746,51 @@ class ValidationWorker(QObject):
                     cell_address=f"{self.header_row + 1}행 이후 기준 항목",
                     expected_value="모든 기준 항목 값 입력",
                     actual_value=f"빈 식별값 {blank_count:,}건",
+                    view_type="row_preview",
+                    diff_payload=_build_row_preview_payload(
+                        base_sheet.frame,
+                        base_sheet,
+                        self.header_row,
+                        blank_positions,
+                        self.key,
+                        total_count=blank_count,
+                        row_label_header="원본 행",
+                        highlight_key_mode="blank",
+                    ),
                 ))
             if duplicates:
                 duplicate_text = "; ".join(
                     display_composite_key(self.key, value)
                     for value in sorted(duplicates)[:10]
                 )
+                dup_positions_by_key: dict[tuple[str, ...], list[int]] = {}
+                dup_row_count = 0
+                for pos, value in enumerate(raw_keys):
+                    if value in duplicates:
+                        dup_row_count += 1
+                        bucket = dup_positions_by_key.setdefault(value, [])
+                        if len(bucket) < _MAX_ISSUE_PREVIEW_ROWS:
+                            bucket.append(pos)
+                dup_preview_positions: list[int] = []
+                for key_val in sorted(dup_positions_by_key):
+                    for pos in dup_positions_by_key[key_val]:
+                        dup_preview_positions.append(pos)
+                        if len(dup_preview_positions) >= _MAX_ISSUE_PREVIEW_ROWS:
+                            break
+                    if len(dup_preview_positions) >= _MAX_ISSUE_PREVIEW_ROWS:
+                        break
+                dup_payload = _build_row_preview_payload(
+                    base_sheet.frame,
+                    base_sheet,
+                    self.header_row,
+                    dup_preview_positions,
+                    self.key,
+                    total_count=dup_row_count,
+                    row_label_header="원본 행",
+                    highlight_key_mode="all",
+                )
+                dup_payload["unit"] = "행"
+                dup_payload["problem_summary"] = f"중복 기준값 {len(duplicates):,}개"
                 issues.append(ValidationIssue(
                     "오류", self.base_path.name, "중복 식별값",
                     f"중복값 {len(duplicates):,}개: {duplicate_text}",
@@ -1614,6 +2799,8 @@ class ValidationWorker(QObject):
                     cell_address=f"{self.header_row + 1}행 이후 기준 항목",
                     expected_value="고유한 식별값",
                     actual_value=duplicate_text,
+                    view_type="row_preview",
+                    diff_payload=dup_payload,
                 ))
             base_key_set = set(valid_keys)
             base_ok = not any(issue.severity == "오류" and issue.file_name == self.base_path.name for issue in issues)
@@ -1621,36 +2808,91 @@ class ValidationWorker(QObject):
         written_sources: dict[tuple[str, ...], list[Path]] = {}
         total_steps = max(len(self.files), 1)
 
-        def _preload_file(target_path: Path) -> tuple[FileStamp, SheetData]:
-            st = file_stamp(target_path)
-            sh = load_sheet(
-                target_path,
-                self.header_row,
-                base_headers,
-                sparse_data_rows=True,
-            )
-            return st, sh
+        def _preload_file(
+            target_path: Path,
+        ) -> tuple[FileStamp, SheetData, tuple[str, ...], dict[tuple[int, int], str]]:
+            token = _validation_cancel_event.set(self._cancel)
+            try:
+                self._check_cancel()
+                st = file_stamp(target_path)
+                self._check_cancel()
+                sh = load_sheet(
+                    target_path,
+                    self.header_row,
+                    base_headers,
+                    sparse_data_rows=True,
+                    stamp=st,
+                )
+                self._check_cancel()
+                merged: tuple[str, ...] = ()
+                special: dict[tuple[int, int], str] = {}
+                if target_path.suffix.lower() in {".xlsx", ".xlsm"}:
+                    merged = _merged_cell_ranges(target_path)
+                    if self.mode == "union":
+                        special = _special_cell_format_categories(target_path, st)
+                return st, sh, merged, special
+            finally:
+                _validation_cancel_event.reset(token)
 
         base_key = str(self.base_path.resolve())
-        preload_targets = [p for p in self.files if str(p.resolve()) != base_key]
-        preloaded: dict[str, tuple[FileStamp | None, SheetData | None, Exception | None]] = {}
-        if len(preload_targets) > 1:
-            self.progress.emit(-1, f"제출 파일 {len(preload_targets)}개 읽는 중…")
-            with ThreadPoolExecutor(max_workers=min(4, len(preload_targets))) as pool:
-                future_map = {str(p.resolve()): pool.submit(_preload_file, p) for p in preload_targets}
+        preload_targets = [
+            p for p in self.files
+            if str(p.resolve()) != base_key and p.suffix.lower() != ".xls"
+        ]
+        preloaded: dict[
+            str,
+            tuple[
+                FileStamp | None,
+                SheetData | None,
+                tuple[str, ...] | None,
+                dict[tuple[int, int], str] | None,
+                Exception | None,
+            ],
+        ] = {}
+        base_special_future = None
+        self._check_cancel()
+        if preload_targets or (self.mode == "union" and self.base_path.suffix.lower() in {".xlsx", ".xlsm"}):
+            if len(preload_targets) > 1:
+                self.progress.emit(-1, f"제출 파일 {len(preload_targets)}개 병렬 읽기 및 스캔 중…")
+            self._check_cancel()
+            pool = ThreadPoolExecutor(max_workers=min(4, max(1, len(preload_targets) + (1 if self.mode == "union" else 0))))
+            try:
+                if self.mode == "union":
+                    def _load_base_special():
+                        token = _validation_cancel_event.set(self._cancel)
+                        try:
+                            return _special_cell_format_categories(self.base_path, stamps[base_key])
+                        finally:
+                            _validation_cancel_event.reset(token)
+                    base_special_future = pool.submit(_load_base_special)
+                future_map = {}
+                for path in preload_targets:
+                    self._check_cancel()
+                    future_map[str(path.resolve())] = pool.submit(_preload_file, path)
                 for kp, fut in future_map.items():
+                    self._check_cancel()
                     try:
-                        self._check_cancel()
-                    except Exception:
-                        for pending in future_map.values():
-                            pending.cancel()
+                        st, sh, merged, special = fut.result()
+                        preloaded[kp] = (st, sh, merged, special, None)
+                    except InterruptedError:
                         raise
-                    try:
-                        st, sh = fut.result()
-                        preloaded[kp] = (st, sh, None)
                     except Exception as exc:
-                        preloaded[kp] = (None, None, exc)
-
+                        preloaded[kp] = (None, None, None, None, exc)
+                base_special = base_special_future.result() if base_special_future is not None else {}
+            except Exception:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
+        else:
+            base_special = (
+                _special_cell_format_categories(self.base_path, stamps[base_key])
+                if self.mode == "union" else {}
+            )
+        base_format_samples = (
+            _prepare_union_base_format_samples(base_sheet, self.header_row, base_special)
+            if self.mode == "union" and base_ok else None
+        )
         base_index: dict[tuple[str, ...], int] | None = None
         for index, path in enumerate(self.files, start=1):
             self._check_cancel()
@@ -1660,44 +2902,82 @@ class ValidationWorker(QObject):
             result = file_results[key_path]
             try:
                 if key_path in preloaded:
-                    st, sh, load_exc = preloaded[key_path]
+                    st, sh, merged_ranges, submitted_special, load_exc = preloaded[key_path]
                     if load_exc is not None:
                         raise load_exc
                     assert st is not None and sh is not None
                     stamps[key_path] = st
                     sheet = sh
                 else:
-                    stamps[key_path] = file_stamp(path)
+                    sub_stamp = file_stamp(path)
+                    stamps[key_path] = sub_stamp
                     sheet = load_sheet(
                         path,
                         self.header_row,
                         base_headers,
                         sparse_data_rows=True,
+                        stamp=sub_stamp,
                     )
+                    merged_ranges = _merged_cell_ranges(path)
+                    submitted_special = None
                 sheets[key_path] = sheet
                 result.row_count = int(sheet.active_rows().sum())
                 result.issues.extend(_merged_cell_issues(
-                    path, sheet, _merged_cell_ranges(path), self.header_row,
-                    sheet.source_max_row, max(len(sheet.headers), len(base_headers)),
+                    path,
+                    sheet,
+                    merged_ranges if merged_ranges is not None else _merged_cell_ranges(path),
+                    self.header_row,
+                    sheet.source_max_row,
+                    max(len(sheet.headers), len(base_headers)),
                 ))
                 result.issues.extend(self._compare_structure(path.name, base_sheet, sheet))
                 if self.mode == "union" and not result.has_error:
-                    result.issues.extend(_union_numeric_format_issues(path.name, base_sheet, sheet))
-                if self.mode == "union" and normalized_text(path.name) in existing_sources:
-                    result.issues.append(ValidationIssue(
-                        "경고", path.name, "이미 병합한 파일",
-                        f"원본의 {SOURCE_COLUMN} 열에 이 파일명이 이미 있습니다.",
+                    result.issues.extend(_union_numeric_format_issues(
+                        path.name,
+                        base_sheet,
+                        sheet,
+                        base_path=self.base_path,
+                        submitted_path=path,
+                        header_row=self.header_row,
+                        base_special=base_special,
+                        submitted_stamp=stamps[key_path],
+                        base_format_samples=base_format_samples,
+                        submitted_special=submitted_special,
                     ))
-                missing_formula = _uncached_formula_cells(path)
-                if missing_formula:
+                matched_source_positions = existing_source_positions.get(normalized_text(path.name), [])
+                if self.mode == "union" and matched_source_positions:
+                    source_col_letter = get_column_letter(base_headers.index(SOURCE_COLUMN) + 1)
+                    preview_positions = matched_source_positions[:_MAX_ISSUE_PREVIEW_ROWS]
+                    distinct_sources = list(dict.fromkeys(
+                        _format_preview_value(base_sheet.frame.at[pos, SOURCE_COLUMN])
+                        for pos in matched_source_positions
+                    ))
                     result.issues.append(ValidationIssue(
-                        "오류", path.name, "수식 계산 결과 없음",
-                        ", ".join(missing_formula),
-                        "Excel에서 수식을 다시 계산하고 저장한 뒤 재시도하십시오.",
-                        sheet_name=sheet.sheet_name,
-                        cell_address=", ".join(missing_formula),
-                        expected_value="저장된 수식 계산 결과",
-                        actual_value="계산 결과 없음",
+                        "경고",
+                        path.name,
+                        "이미 병합한 파일",
+                        f"원본의 {SOURCE_COLUMN}({source_col_letter}{self.header_row}) 열에 이 파일명이 이미 {len(matched_source_positions):,}행 있습니다.",
+                        sheet_name=base_sheet.sheet_name,
+                        cell_address=f"{source_col_letter}{self.header_row}",
+                        actual_value=", ".join(distinct_sources[:5]),
+                        view_type="row_preview",
+                        diff_payload=_build_already_merged_payload(
+                            base_sheet.frame,
+                            base_sheet,
+                            self.header_row,
+                            preview_positions,
+                            source_col_letter,
+                            path.name,
+                            total_count=len(matched_source_positions),
+                        ),
+                    ))
+                missing_formula, missing_formula_total = _uncached_formula_summary(path)
+                if missing_formula:
+                    result.issues.append(_build_uncached_formula_issue(
+                        path.name,
+                        sheet.sheet_name,
+                        missing_formula,
+                        missing_formula_total,
                     ))
 
                 if self.mode == "left" and not result.has_error:
@@ -1720,6 +3000,7 @@ class ValidationWorker(QObject):
                     "오류", path.name, "파일 읽기", str(exc),
                     "파일이 손상되었거나 암호화되었는지 확인한 뒤 다시 시도하십시오.",
                     actual_value=str(exc),
+                    view_type="text",
                 ))
 
             issues.extend(result.issues)
@@ -1804,6 +3085,16 @@ class ValidationWorker(QObject):
                         "\n".join(detail_lines),
                         f"중복된 파일들을 서로 확인하여 {key_label}로 중복된 값이 없도록 "
                         "정리한 후 파일검증을 다시 실행하십시오.",
+                        view_type="cross_file_conflict",
+                        diff_payload=_build_cross_file_conflict_payload(
+                            all_keys,
+                            component_conflicts,
+                            sheets,
+                            self.header_row,
+                            self.key,
+                            base_headers,
+                            numeric_key_columns,
+                        ),
                     )
                     issues.append(issue)
                     for path in component:
@@ -1818,7 +3109,11 @@ class ValidationWorker(QObject):
                 if self.mode == "union" else len(base_sheet.frame))
         if self.mode == "union" and rows == 0 and base_ok and not any(f.has_error for f in file_results.values()):
             base_ok = False
-            issues.append(ValidationIssue("오류", self.base_path.name, "데이터 없음", "병합할 데이터가 없습니다. 헤더 행을 확인하십시오."))
+            issues.append(ValidationIssue(
+                "오류", self.base_path.name, "데이터 없음",
+                "병합할 데이터가 없습니다. 헤더 행을 확인하십시오.",
+                view_type="text",
+            ))
         if self.mode == "union" and base_merges:
             output_last_row = self.header_row + rows
             if output_last_row > self.header_row:
@@ -1840,7 +3135,12 @@ class ValidationWorker(QObject):
 
     @staticmethod
     def _validate_headers(
-        file_name: str, sheet: SheetData, header_row: int
+        file_name: str,
+        sheet: SheetData,
+        header_row: int,
+        *,
+        row_label: str = "제출",
+        reference_headers: list[str] | None = None,
     ) -> list[ValidationIssue]:
         issues: list[ValidationIssue] = []
         duplicates = _duplicate_values([value for value in sheet.normalized_headers if value])
@@ -1849,21 +3149,53 @@ class ValidationWorker(QObject):
             for i, header in enumerate(sheet.normalized_headers) if not header
         }, key=coordinate_to_tuple)
         if blank_cells:
+            blank_indices = {coordinate_to_tuple(cell)[1] - 1 for cell in blank_cells}
+            if reference_headers is not None:
+                has_inside = any(idx < len(reference_headers) for idx in blank_indices)
+                has_outside = any(idx >= len(reference_headers) for idx in blank_indices)
+                if has_inside and has_outside:
+                    blank_action = (
+                        "원본 열 위치에는 헤더 이름을 입력하고, "
+                        "원본에 없는 오른쪽 열의 데이터는 제거하십시오."
+                    )
+                elif has_inside:
+                    blank_action = "원본과 동일한 헤더 이름을 입력하십시오."
+                else:
+                    blank_action = "원본에 없는 열에 입력된 데이터를 제거하십시오."
+            else:
+                blank_action = "해당 열에 헤더 이름을 입력하거나 데이터를 제거하십시오."
             issues.append(ValidationIssue(
                 "오류", file_name, "빈 헤더",
                 "처리 범위에 이름이 없는 헤더가 있습니다: "
                 + ", ".join(blank_cells),
-                "해당 열에 헤더 이름을 입력하거나 데이터를 제거하십시오.",
+                blank_action,
                 sheet_name=sheet.sheet_name,
                 cell_address=", ".join(blank_cells),
                 expected_value="비어 있지 않은 헤더 이름",
                 actual_value="빈 값",
+                view_type="header_single",
+                diff_payload=_build_header_single_payload(
+                    sheet.headers,
+                    header_row,
+                    row_label,
+                    blank_indices,
+                    blank_indices=blank_indices,
+                    problem_summary=f"빈 헤더 셀: {_summarize_positions(blank_cells)}",
+                    reference_headers=reference_headers,
+                ),
             ))
         if duplicates:
+            duplicate_indices = {
+                index for index, value in enumerate(sheet.normalized_headers)
+                if value in duplicates
+            }
             duplicate_cells = [
                 f"{get_column_letter(index + 1)}"
-                for index, value in enumerate(sheet.normalized_headers)
-                if value in duplicates
+                for index in sorted(duplicate_indices)
+            ]
+            dup_summary_items = [
+                f"{get_column_letter(index + 1)}{header_row}({sheet.headers[index]})"
+                for index in sorted(duplicate_indices)
             ]
             issues.append(ValidationIssue(
                 "오류", file_name, "중복 헤더", ", ".join(sorted(duplicates)),
@@ -1874,17 +3206,37 @@ class ValidationWorker(QObject):
                 ),
                 expected_value="고유한 헤더 이름",
                 actual_value=", ".join(sorted(duplicates)),
+                view_type="header_single",
+                diff_payload=_build_header_single_payload(
+                    sheet.headers,
+                    header_row,
+                    row_label,
+                    duplicate_indices,
+                    problem_summary=f"중복 열: {_summarize_positions(dup_summary_items)}",
+                    reference_headers=reference_headers,
+                ),
             ))
         return issues
 
     def _compare_structure(self, file_name: str, base: SheetData, submitted: SheetData) -> list[ValidationIssue]:
-        issues = self._validate_headers(file_name, submitted, self.header_row)
-        expected_headers = (
-            [header for header in base.headers if header != SOURCE_COLUMN]
-            if self.mode == "union" and SOURCE_COLUMN in base.headers else base.headers
-        )
+        if self.mode == "union" and SOURCE_COLUMN in base.headers:
+            expected_pairs = [
+                (index + 1, header) for index, header in enumerate(base.headers)
+                if header != SOURCE_COLUMN
+            ]
+        else:
+            expected_pairs = [(index + 1, header) for index, header in enumerate(base.headers)]
+        expected_col_indices = [col_idx for col_idx, _ in expected_pairs]
+        expected_headers = [header for _, header in expected_pairs]
         expected_normalized = [normalized_text(header) for header in expected_headers]
-        if submitted.normalized_headers != expected_normalized:
+        issues = self._validate_headers(
+            file_name,
+            submitted,
+            self.header_row,
+            row_label="제출",
+            reference_headers=expected_headers,
+        )
+        if not issues and submitted.normalized_headers != expected_normalized:
             base_set = set(expected_normalized)
             submitted_set = set(submitted.normalized_headers)
             missing = [expected_headers[index] for index, value in enumerate(expected_normalized) if value not in submitted_set]
@@ -1904,6 +3256,14 @@ class ValidationWorker(QObject):
                     cell_address=f"{self.header_row}행",
                     expected_value=", ".join(expected_headers),
                     actual_value=", ".join(submitted.headers),
+                    view_type="header_align",
+                    diff_payload=_build_header_align_payload(
+                        expected_headers,
+                        expected_col_indices,
+                        submitted.headers,
+                        self.header_row,
+                        highlight_missing=True,
+                    ),
                 ))
             if extra:
                 extra_cells = [
@@ -1923,6 +3283,14 @@ class ValidationWorker(QObject):
                     ),
                     expected_value=", ".join(expected_headers),
                     actual_value=", ".join(submitted.headers),
+                    view_type="header_align",
+                    diff_payload=_build_header_align_payload(
+                        expected_headers,
+                        expected_col_indices,
+                        submitted.headers,
+                        self.header_row,
+                        highlight_extra=True,
+                    ),
                 ))
             if not missing and not extra and not issues and not _duplicate_values(expected_normalized):
                 issues.append(ValidationIssue(
@@ -1933,6 +3301,12 @@ class ValidationWorker(QObject):
                     cell_address=f"{self.header_row}행",
                     expected_value=", ".join(expected_headers),
                     actual_value=", ".join(submitted.headers),
+                    view_type="header_pos",
+                    diff_payload=_build_header_pos_payload(
+                        expected_headers,
+                        submitted.headers,
+                        self.header_row,
+                    ),
                 ))
         if _comparable_title_rows(submitted.title_rows) != _comparable_title_rows(base.title_rows):
             title_end_row = self.header_row - 1
@@ -1944,11 +3318,16 @@ class ValidationWorker(QObject):
                 file_name,
                 "제목 영역 차이",
                 f"원본 파일과 제출 파일의 제목 영역({title_range}) 셀 내용이 다릅니다.",
-                "제목 내용을 확인하십시오. 헤더와 데이터 구조가 정상이면 병합할 수 있습니다.",
+                "병합 시 원본 제목이 유지됩니다. 원본 및 제출 파일의 제목 내용을 확인하십시오.",
                 sheet_name=submitted.sheet_name,
                 cell_address=title_range,
                 expected_value=str(_comparable_title_rows(base.title_rows)),
                 actual_value=str(_comparable_title_rows(submitted.title_rows)),
+                view_type="title_diff",
+                diff_payload=_build_title_diff_payload(
+                    base.title_rows,
+                    submitted.title_rows,
+                ),
             ))
         return issues
 
@@ -1974,10 +3353,19 @@ class ValidationWorker(QObject):
                 cell_address=f"{self.header_row}행",
                 expected_value=", ".join(self.key),
                 actual_value=", ".join(sheet.headers),
+                view_type="header_align",
+                diff_payload=_build_header_align_payload(
+                    base_headers,
+                    list(range(1, len(base_headers) + 1)),
+                    sheet.headers,
+                    self.header_row,
+                    highlight_keys=set(missing_keys),
+                ),
             ))
             return
         value_columns = [column for column in base_headers if column not in self.key]
         active = sheet.frame.loc[sheet.active_rows(value_columns)]
+        active_indices = active.index.tolist()
         active_key_cols = [active[k].tolist() for k in self.key]
         active_key_rows = list(zip(*active_key_cols))
         active_keys: list[tuple[str, ...] | None] = []
@@ -1996,7 +3384,8 @@ class ValidationWorker(QObject):
                     base_index[norm_parts] = idx
         format_difference_count = 0
         format_samples: list[str] = []
-        for key_parts, key_value in zip(active_key_rows, active_keys):
+        format_preview_rows: list[list[str]] = []
+        for row_idx, key_parts, key_value in zip(active_indices, active_key_rows, active_keys):
             if key_value is None or key_value not in base_index:
                 continue
             base_row = base_index[key_value]
@@ -2006,10 +3395,18 @@ class ValidationWorker(QObject):
                 base_value = base_sheet.frame.at[base_row, key]
                 if normalized_key(base_value) != normalized_key(submitted_value):
                     format_difference_count += 1
-                    if len(format_samples) < 10:
+                    if len(format_samples) < _MAX_ISSUE_PREVIEW_ROWS:
                         format_samples.append(f"{key}: 원본 {base_value} / 제출 {submitted_value}")
+                        excel_row = _excel_row_number(sheet, int(row_idx), self.header_row)
+                        format_preview_rows.append([
+                            f"{excel_row:,}행",
+                            key,
+                            _format_preview_value(base_value),
+                            _format_preview_value(submitted_value),
+                        ])
         changed_count = 0
         changed_samples: list[str] = []
+        changed_preview_rows: list[list[str]] = []
         active_val_cols = [active[col].tolist() for col in value_columns]
         base_val_cols = {col: base_sheet.frame[col].to_dict() for col in value_columns}
         for key_value, row_vals in zip(active_keys, zip(*active_val_cols)):
@@ -2024,12 +3421,25 @@ class ValidationWorker(QObject):
                     continue
                 if not _same_cell_value(submitted_value, base_value):
                     changed_count += 1
-                    if len(changed_samples) < 10:
+                    if len(changed_samples) < _MAX_ISSUE_PREVIEW_ROWS:
                         changed_samples.append(
                             f"{display_composite_key(self.key, key_value)}/{column}: "
                             f"{base_value} -> {submitted_value}"
                         )
+                        key_text = (
+                            key_value[0] if len(self.key) == 1
+                            else display_composite_key(self.key, key_value)
+                        )
+                        changed_preview_rows.append([
+                            key_text,
+                            column,
+                            _format_preview_value(base_value),
+                            _format_preview_value(submitted_value),
+                        ])
         if blank_count:
+            blank_positions = [
+                int(pos) for pos, value in zip(active_indices, active_keys) if value is None
+            ][:_MAX_ISSUE_PREVIEW_ROWS]
             result.issues.append(ValidationIssue(
                 "오류", path.name, "작성 행의 빈 식별값", f"{blank_count:,}건",
                 "작성한 행의 모든 기준 항목 값을 입력하십시오.",
@@ -2037,8 +3447,47 @@ class ValidationWorker(QObject):
                 cell_address=f"{self.header_row + 1}행 이후 기준 항목",
                 expected_value="모든 기준 항목 값 입력",
                 actual_value=f"빈 식별값 {blank_count:,}건",
+                view_type="row_preview",
+                diff_payload=_build_row_preview_payload(
+                    sheet.frame,
+                    sheet,
+                    self.header_row,
+                    blank_positions,
+                    self.key,
+                    total_count=blank_count,
+                    row_label_header="제출 행",
+                    highlight_key_mode="blank",
+                ),
             ))
         if duplicates:
+            dup_positions_by_key: dict[tuple[str, ...], list[int]] = {}
+            dup_row_count = 0
+            for pos, value in zip(active_indices, active_keys):
+                if value in duplicates:
+                    dup_row_count += 1
+                    bucket = dup_positions_by_key.setdefault(value, [])
+                    if len(bucket) < _MAX_ISSUE_PREVIEW_ROWS:
+                        bucket.append(int(pos))
+            dup_preview_positions: list[int] = []
+            for key_val in sorted(dup_positions_by_key):
+                for pos in dup_positions_by_key[key_val]:
+                    dup_preview_positions.append(pos)
+                    if len(dup_preview_positions) >= _MAX_ISSUE_PREVIEW_ROWS:
+                        break
+                if len(dup_preview_positions) >= _MAX_ISSUE_PREVIEW_ROWS:
+                    break
+            dup_payload = _build_row_preview_payload(
+                sheet.frame,
+                sheet,
+                self.header_row,
+                dup_preview_positions,
+                self.key,
+                total_count=dup_row_count,
+                row_label_header="제출 행",
+                highlight_key_mode="all",
+            )
+            dup_payload["unit"] = "행"
+            dup_payload["problem_summary"] = f"중복 기준값 {len(duplicates):,}개"
             result.issues.append(ValidationIssue(
                 "오류", path.name, "파일 내부 중복 작성",
                 "; ".join(
@@ -2053,8 +3502,18 @@ class ValidationWorker(QObject):
                     display_composite_key(self.key, value)
                     for value in sorted(duplicates)[:10]
                 ),
+                view_type="row_preview",
+                diff_payload=dup_payload,
             ))
         if unknown:
+            unknown_set = set(unknown)
+            unknown_positions: list[int] = []
+            unknown_row_count = 0
+            for pos, value in zip(active_indices, active_keys):
+                if value in unknown_set:
+                    unknown_row_count += 1
+                    if len(unknown_positions) < _MAX_ISSUE_PREVIEW_ROWS:
+                        unknown_positions.append(int(pos))
             unknown_values = [
                 value[0] if len(self.key) == 1
                 else display_composite_key(self.key, value)
@@ -2064,6 +3523,20 @@ class ValidationWorker(QObject):
             if len(unknown) > 10:
                 unknown_text += f" 외 {len(unknown) - 10:,}건"
             key_label = " + ".join(self.key)
+            unknown_payload = _build_row_preview_payload(
+                sheet.frame,
+                sheet,
+                self.header_row,
+                unknown_positions,
+                self.key,
+                total_count=unknown_row_count,
+                row_label_header="제출 행",
+                highlight_key_mode="all",
+                status_col_header="원본 존재 여부",
+                status_value="없음",
+            )
+            if unknown_row_count != len(unknown):
+                unknown_payload["problem_summary"] = f"고유 미존재 기준값 {len(unknown):,}개"
             result.issues.append(ValidationIssue(
                 "오류", path.name, f"원본파일에 없는 기준항목({key_label}) 값 존재",
                 f"미존재 기준항목 값 : {unknown_text}\n\n해당 파일 : {path.name}",
@@ -2075,6 +3548,8 @@ class ValidationWorker(QObject):
                 actual_value="; ".join(
                     display_composite_key(self.key, value) for value in unknown[:10]
                 ),
+                view_type="row_preview",
+                diff_payload=unknown_payload,
             ))
         if format_difference_count:
             result.issues.append(ValidationIssue(
@@ -2083,8 +3558,18 @@ class ValidationWorker(QObject):
                 "숫자값이 같아 같은 행으로 매칭했습니다. 기준항목의 표기를 확인하십시오.",
                 sheet_name=sheet.sheet_name,
                 cell_address=f"{self.header_row + 1}행 이후 기준 항목",
+                view_type="value_diff",
+                diff_payload={
+                    "columns": ["제출 행", "기준 항목 열", "원본 표기", "제출 표기"],
+                    "rows": format_preview_rows,
+                    "highlights": [(r_idx, 3, "warning") for r_idx in range(len(format_preview_rows))],
+                    "total_count": format_difference_count,
+                    "shown_count": len(format_preview_rows),
+                    "unit": "셀",
+                },
             ))
         if changed_count:
+            key_label = " + ".join(self.key)
             result.issues.append(ValidationIssue(
                 "경고", path.name, "기준값 변경",
                 f"{changed_count:,}셀: {'; '.join(changed_samples)}",
@@ -2093,6 +3578,15 @@ class ValidationWorker(QObject):
                 cell_address=f"{self.header_row + 1}행 이후 변경 셀",
                 expected_value="원본 파일의 기존 값",
                 actual_value="; ".join(changed_samples),
+                view_type="value_diff",
+                diff_payload={
+                    "columns": [f"기준 항목 ({key_label})", "열", "원본 기존 값", "제출 덮어쓸 값"],
+                    "rows": changed_preview_rows,
+                    "highlights": [(r_idx, 3, "warning") for r_idx in range(len(changed_preview_rows))],
+                    "total_count": changed_count,
+                    "shown_count": len(changed_preview_rows),
+                    "unit": "셀",
+                },
             ))
         if result.has_error:
             return
@@ -2245,82 +3739,193 @@ def _source_column_number_formats(
     return formats
 
 
+def _styles_number_formats(archive: zipfile.ZipFile) -> dict[int, str]:
+    try:
+        style_xml = archive.read("xl/styles.xml")
+    except KeyError:
+        return {}
+    style_root = ElementTree.fromstring(style_xml)
+    ns = f"{{{_SPREADSHEET_NS}}}"
+    declared_formats = {
+        int(node.attrib["numFmtId"])
+        for node in style_root.findall(f"{ns}numFmts/{ns}numFmt")
+    }
+    # Check original IDs before openpyxl rebases custom IDs to 164+:
+    # a dangling ID must not alias a valid format after normalization.
+    dangling_styles = {
+        index for index, node in enumerate(style_root.findall(f"{ns}cellXfs/{ns}xf"))
+        if (number_id := int(node.get("numFmtId", "0"))) >= BUILTIN_FORMATS_MAX_SIZE
+        and number_id not in declared_formats
+    }
+    stylesheet = Stylesheet.from_tree(style_root)
+    by_style: dict[int, str] = {}
+    for style_id, style in enumerate(stylesheet.cell_styles):
+        number_id = style.numFmtId
+        custom_index = number_id - BUILTIN_FORMATS_MAX_SIZE
+        if style_id in dangling_styles:
+            number_format = "General"
+        elif number_id < BUILTIN_FORMATS_MAX_SIZE:
+            number_format = BUILTIN_FORMATS.get(number_id, "General")
+        elif 0 <= custom_index < len(stylesheet.number_formats):
+            number_format = stylesheet.number_formats[custom_index]
+        else:
+            number_format = "General"
+        if number_format != "General":
+            by_style[style_id] = number_format
+    return by_style
+
+
+def _col_bytes_to_index(col_bytes: bytes, cache: dict[bytes, int]) -> int:
+    cached = cache.get(col_bytes)
+    if cached is not None:
+        return cached
+    index = 0
+    for byte in col_bytes:
+        index = index * 26 + (byte - 64)
+    cache[col_bytes] = index
+    return index
+
+
+def _extract_cell_style_values(
+    archive: zipfile.ZipFile,
+    scan: WorksheetScan,
+    target_styles: dict[int, str],
+) -> dict[tuple[int, int], str]:
+    if not target_styles:
+        return {}
+    if scan.cell_style_ids is not None:
+        return {
+            (row, column): value
+            for (row, column), style_id in scan.cell_style_ids.items()
+            if row <= scan.max_row
+            and column <= scan.max_column
+            and (value := target_styles.get(style_id)) is not None
+        }
+    part = _first_worksheet_part(archive)
+    if scan.fast_scanned:
+        style_alt = "|".join(str(sid) for sid in sorted(target_styles))
+        cell_pat = re.compile(rb'<c\b([^>]*\bs=["\'](?:' + style_alt.encode("ascii") + rb')["\'][^>]*)>')
+        r_pat = re.compile(rb'\br=["\']([A-Z]+)(\d+)["\']')
+        s_pat = re.compile(rb'\bs=["\'](\d+)["\']')
+        str_targets = {str(sid).encode("ascii"): val for sid, val in target_styles.items()}
+        col_cache: dict[bytes, int] = {}
+        formats: dict[tuple[int, int], str] = {}
+        tail = b""
+        with archive.open(part) as xml:
+            while True:
+                _check_active_validation_cancel()
+                chunk = xml.read(4 * 1024 * 1024)
+                if not chunk:
+                    break
+                buf = tail + chunk
+                last_lt = buf.rfind(b"<")
+                if last_lt > 0 and buf.find(b">", last_lt) < 0:
+                    tail = buf[last_lt:]
+                    buf = buf[:last_lt]
+                else:
+                    tail = b""
+                for match in cell_pat.finditer(buf):
+                    attrs_bytes = match.group(1)
+                    r_match = r_pat.search(attrs_bytes)
+                    s_match = s_pat.search(attrs_bytes)
+                    if not r_match or not s_match:
+                        continue
+                    mapped = str_targets.get(s_match.group(1))
+                    if mapped is None:
+                        continue
+                    row = int(r_match.group(2))
+                    if row > scan.max_row:
+                        continue
+                    col = _col_bytes_to_index(r_match.group(1), col_cache)
+                    formats[row, col] = mapped
+        if tail:
+            for match in cell_pat.finditer(tail):
+                attrs_bytes = match.group(1)
+                r_match = r_pat.search(attrs_bytes)
+                s_match = s_pat.search(attrs_bytes)
+                if not r_match or not s_match:
+                    continue
+                mapped = str_targets.get(s_match.group(1))
+                if mapped is None:
+                    continue
+                row = int(r_match.group(2))
+                if row <= scan.max_row:
+                    formats[row, _col_bytes_to_index(r_match.group(1), col_cache)] = mapped
+        return formats
+
+    formats = {}
+    cell_tag = f"{_SPREADSHEET_NS}}}c"
+    parser = expat.ParserCreate(namespace_separator="}")
+    str_targets_text = {str(sid): val for sid, val in target_styles.items()}
+
+    def start(tag, attrs):
+        if tag != cell_tag:
+            return
+        s_val = attrs.get("s")
+        if not s_val:
+            return
+        mapped = str_targets_text.get(s_val)
+        coordinate = attrs.get("r")
+        if mapped is None or not coordinate:
+            return
+        row, column = coordinate_to_tuple(coordinate)
+        if row > scan.max_row or (not scan.fast_scanned and column > scan.max_column):
+            return
+        formats[row, column] = mapped
+
+    parser.StartElementHandler = start
+    try:
+        with archive.open(part) as xml:
+            while chunk := xml.read(256 * 1024):
+                _check_active_validation_cancel()
+                parser.Parse(chunk, False)
+            parser.Parse(b"", True)
+    finally:
+        parser.StartElementHandler = None
+    return formats
+
+
+@lru_cache(maxsize=32)
+def _special_cell_format_categories_cached(path: str, stamp: FileStamp) -> dict[tuple[int, int], str]:
+    """styles.xml에 백분율·날짜·소수 서식이 있을 때만 해당 스타일 셀 좌표를 조회한다."""
+    source = Path(path)
+    with xlsx_compatible_path(source) as readable:
+        with zipfile.ZipFile(readable) as archive:
+            by_style = _styles_number_formats(archive)
+            special_styles = {
+                sid: category
+                for sid, fmt in by_style.items()
+                if (category := _cell_format_category(fmt)) != "일반 숫자"
+            }
+            if not special_styles:
+                return {}
+            scan = _scan_first_worksheet(readable)
+            return _extract_cell_style_values(archive, scan, special_styles)
+
+
+def _special_cell_format_categories(path: Path, stamp: FileStamp | None = None) -> dict[tuple[int, int], str]:
+    if path.suffix.lower() not in {".xlsx", ".xlsm", ".xls"}:
+        return {}
+    try:
+        return _special_cell_format_categories_cached(
+            str(path.resolve()),
+            stamp if stamp is not None else file_stamp(path),
+        )
+    except (OSError, RuntimeError, zipfile.BadZipFile, ElementTree.ParseError):
+        return {}
+
+
 @lru_cache(maxsize=32)
 def _cell_number_formats_cached(path: str, stamp: FileStamp) -> dict[tuple[int, int], str]:
     # Reading only styles.xml avoids loading the potentially huge sharedStrings
     # table. Use openpyxl's own normalization for custom and built-in formats.
     with xlsx_compatible_path(Path(path)) as readable:
         with zipfile.ZipFile(readable) as archive:
-            try:
-                style_xml = archive.read("xl/styles.xml")
-            except KeyError:
-                return {}
-            style_root = ElementTree.fromstring(style_xml)
-            ns = f"{{{_SPREADSHEET_NS}}}"
-            declared_formats = {
-                int(node.attrib["numFmtId"])
-                for node in style_root.findall(f"{ns}numFmts/{ns}numFmt")
-            }
-            # Check original IDs before openpyxl rebases custom IDs to 164+:
-            # a dangling ID must not alias a valid format after normalization.
-            dangling_styles = {
-                index for index, node in enumerate(style_root.findall(f"{ns}cellXfs/{ns}xf"))
-                if (number_id := int(node.get("numFmtId", "0"))) >= BUILTIN_FORMATS_MAX_SIZE
-                and number_id not in declared_formats
-            }
-            stylesheet = Stylesheet.from_tree(style_root)
-            by_style = {}
-            for style_id, style in enumerate(stylesheet.cell_styles):
-                number_id = style.numFmtId
-                custom_index = number_id - BUILTIN_FORMATS_MAX_SIZE
-                if style_id in dangling_styles:
-                    number_format = "General"
-                elif number_id < BUILTIN_FORMATS_MAX_SIZE:
-                    number_format = BUILTIN_FORMATS.get(number_id, "General")
-                elif 0 <= custom_index < len(stylesheet.number_formats):
-                    number_format = stylesheet.number_formats[custom_index]
-                else:
-                    number_format = "General"
-                if number_format != "General":
-                    by_style[style_id] = number_format
+            by_style = _styles_number_formats(archive)
             if not by_style:
                 return {}
             scan = _scan_first_worksheet(readable)
-            if scan.cell_style_ids is not None:
-                return {
-                    (row, column): number_format
-                    for (row, column), style_id in scan.cell_style_ids.items()
-                    if row <= scan.max_row
-                    and column <= scan.max_column
-                    and (number_format := by_style.get(style_id)) is not None
-                }
-            formats = {}
-            cell_tag = f"{_SPREADSHEET_NS}}}c"
-            parser = expat.ParserCreate(namespace_separator="}")
-
-            def start(tag, attrs):
-                if tag != cell_tag or not attrs.get("s"):
-                    return
-                number_format = by_style.get(int(attrs["s"]))
-                # Do not parse coordinates for the common General style.
-                coordinate = attrs.get("r")
-                if number_format is None or not coordinate:
-                    # Do not guess where an unaddressed cell's style belongs.
-                    return
-                row, column = coordinate_to_tuple(coordinate)
-                if row > scan.max_row or (not scan.fast_scanned and column > scan.max_column):
-                    return
-                formats[row, column] = number_format
-
-            parser.StartElementHandler = start
-            try:
-                with archive.open(_first_worksheet_part(archive)) as xml:
-                    while chunk := xml.read(256 * 1024):
-                        parser.Parse(chunk, False)
-                    parser.Parse(b"", True)
-            finally:
-                parser.StartElementHandler = None
-            return formats
+            return _extract_cell_style_values(archive, scan, by_style)
 
 
 def _cell_number_formats(path: Path):
@@ -2597,85 +4202,71 @@ def _write_frame_to_original_excel(
         )
         _check_cancel(cancel)
         progress_callback(-1, "Excel 형식 변환 중…")
-        pythoncom.CoInitialize()
-        excel = original_book = generated_book = check_book = None
-        try:
-            excel = win32com.client.DispatchEx("Excel.Application")
-            excel.Visible = False
-            excel.DisplayAlerts = False
-            excel.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
-            excel.EnableEvents = False
-            original_book = excel.Workbooks.Open(
-                str((generated if base_path.suffix.lower() == ".csv" else base_path).resolve()),
-                UpdateLinks=0, ReadOnly=True, IgnoreReadOnlyRecommended=True,
-            )
-            if base_path.suffix.lower() != ".csv":
-                generated_book = excel.Workbooks.Open(
-                    str(generated.resolve()), UpdateLinks=0, ReadOnly=True,
+        with _ExcelComSession() as session:
+            original_book = generated_book = check_book = None
+            try:
+                original_book = session.open_workbook(
+                    generated if base_path.suffix.lower() == ".csv" else base_path,
+                    UpdateLinks=0, ReadOnly=True, IgnoreReadOnlyRecommended=True,
+                )
+                if base_path.suffix.lower() != ".csv":
+                    generated_book = session.open_workbook(
+                        generated, UpdateLinks=0, ReadOnly=True,
+                        IgnoreReadOnlyRecommended=True,
+                    )
+                    last_row = result.header_row + len(frame)
+                    last_column = get_column_letter(len(frame.columns))
+                    address = f"A{result.header_row}:{last_column}{last_row}"
+                    generated_book.Worksheets(1).Range(address).Copy(
+                        Destination=original_book.Worksheets(1).Range(address)
+                    )
+                    base_mask = result.base_sheet.active_rows()
+                    if base_mask.any():
+                        previous_last_row = int(base_mask[base_mask].index[-1]) + result.header_row + 1
+                        if previous_last_row > last_row:
+                            original_book.Worksheets(1).Range(
+                                f"A{last_row + 1}:{last_column}{previous_last_row}"
+                            ).ClearContents()
+                _check_cancel(cancel)
+                if not validation_files_current(result):
+                    raise ValueError("병합 중 파일이 변경되었습니다. 다시 검증하십시오.")
+                progress_callback(-1, "Excel 파일 저장 중…")
+                original_book.SaveAs(
+                    str(temporary_original.resolve()), FileFormat=56 if suffix == ".xls" else 52
+                )
+                if generated_book is not None:
+                    session.close_workbook(generated_book)
+                    generated_book = None
+                session.close_workbook(original_book)
+                original_book = None
+                progress_callback(-1, "저장 파일 검사 중…")
+                check_book = session.open_workbook(
+                    temporary_original, UpdateLinks=0, ReadOnly=True,
                     IgnoreReadOnlyRecommended=True,
                 )
-                last_row = result.header_row + len(frame)
-                last_column = get_column_letter(len(frame.columns))
-                address = f"A{result.header_row}:{last_column}{last_row}"
-                generated_book.Worksheets(1).Range(address).Copy(
-                    Destination=original_book.Worksheets(1).Range(address)
-                )
-                base_mask = result.base_sheet.active_rows()
-                if base_mask.any():
-                    previous_last_row = int(base_mask[base_mask].index[-1]) + result.header_row + 1
-                    if previous_last_row > last_row:
-                        original_book.Worksheets(1).Range(
-                            f"A{last_row + 1}:{last_column}{previous_last_row}"
-                        ).ClearContents()
-            _check_cancel(cancel)
-            if not validation_files_current(result):
-                raise ValueError("병합 중 파일이 변경되었습니다. 다시 검증하십시오.")
-            progress_callback(-1, "Excel 파일 저장 중…")
-            original_book.SaveAs(
-                str(temporary_original.resolve()), FileFormat=56 if suffix == ".xls" else 52
-            )
-            if generated_book is not None:
-                generated_book.Close(SaveChanges=False)
-                generated_book = None
-            original_book.Close(SaveChanges=False)
-            original_book = None
-            progress_callback(-1, "저장 파일 검사 중…")
-            check_book = excel.Workbooks.Open(
-                str(temporary_original.resolve()), UpdateLinks=0, ReadOnly=True,
-                IgnoreReadOnlyRecommended=True,
-            )
-            if check_book.FileFormat != (56 if suffix == ".xls" else 52):
-                raise RuntimeError("임시 결과 파일의 Excel 형식이 원본과 다릅니다.")
-            check_book.Close(SaveChanges=False)
-            check_book = None
-        finally:
-            for book in (check_book, generated_book, original_book):
-                if book is not None:
-                    try:
-                        book.Close(SaveChanges=False)
-                    except Exception:
-                        pass
-            if excel is not None:
-                try:
-                    excel.Quit()
-                except Exception:
-                    pass
-            pythoncom.CoUninitialize()
+                if check_book.FileFormat != (56 if suffix == ".xls" else 52):
+                    raise RuntimeError("임시 결과 파일의 Excel 형식이 원본과 다릅니다.")
+                session.close_workbook(check_book)
+                check_book = None
+            finally:
+                original_book = generated_book = check_book = None
         _check_cancel(cancel)
         progress_callback(-1, "결과 파일 교체 중…")
         _commit_output(temporary_original, output_path, expected_output, cancel,
                        lambda: validation_files_current(result))
 
 
-def _write_frame_to_csv(
+def _stream_csv_batches(
     result: ValidationResult,
     output_path: Path,
-    frame: pd.DataFrame,
+    total: int,
+    extra_headers: list[str],
+    batches: Iterable[tuple[Iterator[tuple[object, ...]], str | None]],
     cancel: threading.Event,
     progress_callback,
     expected_output=_UNSET,
 ) -> None:
-    """첫 시트의 제목·헤더·병합 데이터를 UTF-8 CSV로 원자적으로 저장한다."""
+    """첫 시트의 제목·헤더와 행 배치를 UTF-8 CSV로 원자적으로 스트리밍 저장한다."""
     if expected_output is _UNSET:
         expected_output = destination_stamp(output_path)
     _check_cancel(cancel)
@@ -2689,28 +4280,117 @@ def _write_frame_to_csv(
             writer = csv.writer(stream)
             for title_row in result.base_sheet.title_rows:
                 writer.writerow(title_row)
-            headers = result.base_sheet.raw_headers
-            writer.writerow([*headers, *frame.columns[len(headers):]])
-            total = len(frame)
+            writer.writerow([*result.base_sheet.raw_headers, *extra_headers])
             last_progress = time.monotonic()
-            for offset, row in enumerate(frame.itertuples(index=False, name=None), start=1):
-                checkpoint = offset % 256 == 0
-                if checkpoint:
-                    _check_cancel(cancel)
-                writer.writerow([excel_value(value) for value in row])
-                if not checkpoint and offset != total:
-                    continue
-                now = time.monotonic()
-                if offset == total or now - last_progress >= 0.1:
-                    value = min(99, int(offset / total * 100))
-                    progress_callback(value or -1, f"CSV 저장 {offset:,}/{total:,}행")
-                    last_progress = now
+            offset = 0
+            for rows_iter, append_value in batches:
+                for row in rows_iter:
+                    offset += 1
+                    checkpoint = offset % 256 == 0
+                    if checkpoint:
+                        _check_cancel(cancel)
+                    if append_value is None:
+                        writer.writerow([excel_value(value) for value in row])
+                    else:
+                        writer.writerow([*(excel_value(value) for value in row), append_value])
+                    if not checkpoint and offset != total:
+                        continue
+                    now = time.monotonic()
+                    if offset == total or now - last_progress >= 0.1:
+                        value = min(99, int(offset / total * 100)) if total else 99
+                        progress_callback(value or -1, f"CSV 저장 {offset:,}/{total:,}행")
+                        last_progress = now
         _check_cancel(cancel)
         progress_callback(-1, "CSV 파일 교체 중…")
         _commit_output(temporary_path, output_path, expected_output, cancel,
                        lambda: validation_files_current(result))
     finally:
         temporary_path.unlink(missing_ok=True)
+
+
+def _write_frame_to_csv(
+    result: ValidationResult,
+    output_path: Path,
+    frame: pd.DataFrame,
+    cancel: threading.Event,
+    progress_callback,
+    expected_output=_UNSET,
+) -> None:
+    """첫 시트의 제목·헤더·병합 데이터를 UTF-8 CSV로 원자적으로 저장한다."""
+    headers = result.base_sheet.raw_headers
+    extra_headers = list(frame.columns[len(headers):])
+    _stream_csv_batches(
+        result,
+        output_path,
+        len(frame),
+        extra_headers,
+        [(frame.itertuples(index=False, name=None), None)],
+        cancel,
+        progress_callback,
+        expected_output,
+    )
+
+
+def _write_union_to_csv(
+    result: ValidationResult,
+    paths: list[Path],
+    output_path: Path,
+    cancel: threading.Event,
+    progress_callback,
+    expected_output=_UNSET,
+) -> int:
+    """상하 병합 시 전체 DataFrame을 합치지 않고 시트별로 바로 CSV 스트리밍 저장한다."""
+    base = result.base_sheet
+    if SOURCE_COLUMN in base.headers and base.headers[-1] != SOURCE_COLUMN:
+        raise ValueError(f"{SOURCE_COLUMN} 열은 마지막 열에 있어야 합니다.")
+    data_columns = [header for header in base.headers if header != SOURCE_COLUMN]
+    base_mask = base.active_rows(data_columns)
+    base_active = base.frame if base_mask.all() else base.frame.loc[base_mask]
+    total = len(base_active)
+    _check_output_limits(result.header_row, total, len(data_columns) + 1, result.output_suffix)
+
+    sub_entries: list[tuple[pd.DataFrame, str]] = []
+    for path in paths:
+        _check_cancel(cancel)
+        submission = result.sheets[str(path.resolve())]
+        if any(normalized_text(h) == normalized_text(SOURCE_COLUMN) for h in submission.headers):
+            raise ValueError(f"기존 열과 {SOURCE_COLUMN} 열이 충돌합니다.")
+        sub_mask = submission.active_rows()
+        active = submission.frame if sub_mask.all() else submission.frame.loc[sub_mask]
+        if list(active.columns) != data_columns:
+            active = active[data_columns]
+        total += len(active)
+        _check_output_limits(result.header_row, total, len(data_columns) + 1, result.output_suffix)
+        sub_entries.append((active, path.name))
+
+    has_source_col = SOURCE_COLUMN in base_active.columns
+
+    def _base_rows() -> Iterator[tuple[object, ...]]:
+        if not has_source_col:
+            yield from base_active[data_columns].itertuples(index=False, name=None)
+            return
+        base_name = result.base_path.name
+        for row in base_active[[*data_columns, SOURCE_COLUMN]].itertuples(index=False, name=None):
+            yield (*row[:-1], base_name if is_blank(row[-1]) else row[-1])
+
+    batches: list[tuple[Iterator[tuple[object, ...]], str | None]] = [
+        (_base_rows(), None if has_source_col else result.base_path.name),
+    ]
+    for active, file_name in sub_entries:
+        batches.append((active.itertuples(index=False, name=None), file_name))
+
+    extra_headers = [] if SOURCE_COLUMN in base.headers else [SOURCE_COLUMN]
+    _stream_csv_batches(
+        result,
+        output_path,
+        total,
+        extra_headers,
+        batches,
+        cancel,
+        progress_callback,
+        expected_output,
+    )
+    return total
 
 
 def _build_union(result: ValidationResult, paths: list[Path], cancel: threading.Event | None = None) -> pd.DataFrame:
@@ -2856,53 +4536,62 @@ class MergeWorker(QObject):
     @Slot()
     def run(self) -> None:
         started = time.perf_counter()
+        token = _validation_cancel_event.set(self._cancel)
         try:
             if not self.result.base_ok or self.result.error_paths or set(self.paths) != set(self.result.files):
                 raise ValueError("검증 오류를 확인한 뒤 다시 시도하십시오.")
             _check_cancel(self._cancel)
             if not validation_files_current(self.result):
                 raise ValueError("검증 후 파일이 변경되었습니다. 다시 검증하십시오.")
-            self.progress.emit(-1, "데이터 병합 중…")
-            date_sources: dict[tuple[int, int], tuple[Path, int]] = {}
-            if self.result.mode == "union":
-                frame = _build_union(self.result, self.paths, self._cancel)
-                changes = 0
-            else:
-                frame, changes = _build_left(self.result, self.paths, date_sources, self._cancel)
-            if self._cancel.is_set():
-                raise InterruptedError("사용자가 작업을 취소했습니다.")
             suffix = self.output_path.suffix.lower()
-            _check_output_limits(self.result.header_row, len(frame), len(frame.columns), suffix)
-            self.progress.emit(-1, "CSV 저장 준비 중…" if suffix == ".csv" else "Excel 저장 준비 중…")
-            if suffix == ".csv":
-                _write_frame_to_csv(
-                    self.result, self.output_path, frame, self._cancel, self.progress.emit, self.expected_output,
-                )
-            elif suffix in {".xls", ".xlsm"}:
-                _write_frame_to_original_excel(
-                    self.result, frame, self._cancel, self.progress.emit, date_sources,
-                    self.output_path, self.expected_output,
+            if self.result.mode == "union" and suffix == ".csv":
+                self.progress.emit(-1, "CSV 병합 및 저장 중…")
+                changes = 0
+                row_count = _write_union_to_csv(
+                    self.result, self.paths, self.output_path, self._cancel, self.progress.emit, self.expected_output,
                 )
             else:
-                _write_frame_to_template(
-                    self.result.base_path,
-                    self.output_path,
-                    frame,
-                    self.result.header_row,
-                    self.result.mode == "union",
-                    self._cancel,
-                    self.progress.emit,
-                    format_source_paths=self.paths,
-                    left_date_sources=date_sources,
-                    freshness_check=lambda: validation_files_current(self.result),
-                    expected_output=self.expected_output,
-                )
+                self.progress.emit(-1, "데이터 병합 중…")
+                date_sources: dict[tuple[int, int], tuple[Path, int]] = {}
+                if self.result.mode == "union":
+                    frame = _build_union(self.result, self.paths, self._cancel)
+                    changes = 0
+                else:
+                    frame, changes = _build_left(self.result, self.paths, date_sources, self._cancel)
+                if self._cancel.is_set():
+                    raise InterruptedError("사용자가 작업을 취소했습니다.")
+                row_count = len(frame)
+                _check_output_limits(self.result.header_row, row_count, len(frame.columns), suffix)
+                self.progress.emit(-1, "CSV 저장 준비 중…" if suffix == ".csv" else "Excel 저장 준비 중…")
+                if suffix == ".csv":
+                    _write_frame_to_csv(
+                        self.result, self.output_path, frame, self._cancel, self.progress.emit, self.expected_output,
+                    )
+                elif suffix in {".xls", ".xlsm"}:
+                    _write_frame_to_original_excel(
+                        self.result, frame, self._cancel, self.progress.emit, date_sources,
+                        self.output_path, self.expected_output,
+                    )
+                else:
+                    _write_frame_to_template(
+                        self.result.base_path,
+                        self.output_path,
+                        frame,
+                        self.result.header_row,
+                        self.result.mode == "union",
+                        self._cancel,
+                        self.progress.emit,
+                        format_source_paths=self.paths,
+                        left_date_sources=date_sources,
+                        freshness_check=lambda: validation_files_current(self.result),
+                        expected_output=self.expected_output,
+                    )
             self.progress.emit(100, "병합 완료")
             self.was_completed = True
             self.completed.emit(MergeSummary(
-                self.output_path, len(frame), len(self.paths), changes,
+                self.output_path, row_count, len(self.paths), changes,
                 time.perf_counter() - started,
-                csv_total_rows=(len(self.result.base_sheet.title_rows) + 1 + len(frame)
+                csv_total_rows=(len(self.result.base_sheet.title_rows) + 1 + row_count
                                 if suffix == ".csv" else None),
             ))
         except InterruptedError as exc:
@@ -2910,10 +4599,11 @@ class MergeWorker(QObject):
             self.failed.emit(str(exc))
         except PermissionError:
             self.failed.emit(
-                "결과 파일을 교체할 수 없습니다. Excel 등에서 결과 파일을 닫은 후 다시 시도하십시오. "
-                "기존 결과 파일은 변경하지 않았습니다."
+                "병합결과 파일을 교체할 수 없습니다. Excel 등에서 병합결과 파일을 닫은 후 다시 시도하십시오. "
+                "기존 병합결과 파일은 변경하지 않았습니다."
             )
         except Exception as exc:
             self.failed.emit(f"병합 또는 저장 중 오류가 발생했습니다.\n{exc}")
         finally:
+            _validation_cancel_event.reset(token)
             self.finished.emit()
