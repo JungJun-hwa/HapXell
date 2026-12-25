@@ -12,8 +12,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QPoint, QRect, QSettings, QThread, Qt, QUrl, Signal, Slot
-from PySide6.QtGui import QColor, QDesktopServices, QMouseEvent, QPainter, QPen
+from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QPoint, QRect, QSize, QSettings, QThread, Qt, QUrl, Signal, Slot
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog, QFileDialog, QFrame, QGroupBox,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
@@ -25,12 +25,15 @@ from app_version import APP_VERSION
 from excelmerge_core import (
     BaseInspection, BaseInspectionWorker, FileStamp, FileValidation, MergeSummary,
     MergeWorker, ValidationIssue, ValidationResult, ValidationWorker,
-    discover_excel_files, file_stamp, result_path_for, validation_files_current,
+    SUPPORTED_SUFFIXES, discover_excel_files, file_stamp, result_path_for, validation_files_current,
 )
 
 
 APP_NAME = "ExcelMerge"
 ORGANIZATION_NAME = "JungJun-hwa"
+FILE_CHANGED_REVALIDATION_MESSAGE = (
+    "검증 후 원본 파일 또는 제출 파일이 변경되었습니다. 파일검증을 다시 실행하십시오."
+)
 
 
 @dataclass
@@ -44,10 +47,46 @@ class FileRecord:
     status: str = "대기"
 
 
+class BaseFileComboBox(QComboBox):
+    fileDropped = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+
+    @staticmethod
+    def _excel_path(event) -> Path | None:
+        urls = event.mimeData().urls()
+        if len(urls) != 1 or not urls[0].isLocalFile():
+            return None
+        path = Path(urls[0].toLocalFile()).resolve()
+        return path if path.suffix.lower() in SUPPORTED_SUFFIXES and path.is_file() else None
+
+    def dragEnterEvent(self, event) -> None:
+        if self._excel_path(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:
+        if self._excel_path(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event) -> None:
+        path = self._excel_path(event)
+        if path is None:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        self.fileDropped.emit(str(path))
+
+
 class FileTableModel(QAbstractTableModel):
     checkedChanged = Signal()
     FILE_NAME_COLUMN = 1
-    HEADERS = ("", "파일명", "수정일시", "크기", "행 수", "검증결과")
+    HEADERS = ("", "제출파일", "수정일시", "크기", "행 수", "검증결과")
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -273,56 +312,58 @@ class CenteredCheckBoxDelegate(QStyledItemDelegate):
 
 
 class KeyFieldTable(QTableWidget):
-    """엑셀 헤더 전체를 3행 높이의 복수 선택 목록으로 보여준다."""
+    """엑셀 헤더를 가로 한 줄로 보여주는 복수 선택 목록."""
 
     checkedKeyChanged = Signal()
 
     def __init__(self, parent=None):
-        super().__init__(0, 1, parent)
+        super().__init__(0, 0, parent)
         self._updating = False
         self.setObjectName("keyFieldTable")
-        self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setStyleSheet("QTableWidget#keyFieldTable { border: 0; }")
+        self.setFrameShape(QFrame.Shape.Box)
         self.horizontalHeader().hide()
-        self.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.verticalHeader().setDefaultSectionSize(27)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.verticalHeader().hide()
+        self.verticalHeader().setDefaultSectionSize(30)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.setMinimumWidth(185)
-        self.setMaximumWidth(194)
-        self.setFixedHeight(self.verticalHeader().defaultSectionSize() * 3)
+        self.setFixedHeight(52)
         self.itemChanged.connect(self._item_changed)
 
     def set_headers(self, headers: list[str], preferred: str | list[str] = "") -> None:
         self._updating = True
         try:
             self.clearContents()
-            self.setRowCount(len(headers))
+            self.setRowCount(1 if headers else 0)
+            self.setColumnCount(len(headers))
             preferred_values = [preferred] if isinstance(preferred, str) else preferred
             selected = {value for value in preferred_values if value in headers}
-            for row, header in enumerate(headers):
-                item = QTableWidgetItem(header)
+            for column, header in enumerate(headers):
+                item = QTableWidgetItem(f"{column + 1}  {header}")
+                item.setData(Qt.ItemDataRole.UserRole, header)
                 item.setToolTip(f"{header}\n선택한 항목의 조합으로 행을 식별합니다. 값 열을 하나 이상 남기십시오.")
                 item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
                 item.setCheckState(
                     Qt.CheckState.Checked if header in selected else Qt.CheckState.Unchecked
                 )
-                self.setItem(row, 0, item)
+                self.setItem(0, column, item)
+                self.setColumnWidth(
+                    column, max(112, self.fontMetrics().horizontalAdvance(item.text()) + 42)
+                )
         finally:
             self._updating = False
 
     def selected_keys(self) -> list[str]:
         selected: list[str] = []
-        for row in range(self.rowCount()):
-            item = self.item(row, 0)
+        for column in range(self.columnCount()):
+            item = self.item(0, column)
             if item and item.checkState() == Qt.CheckState.Checked:
-                selected.append(item.text())
+                selected.append(item.data(Qt.ItemDataRole.UserRole))
         return selected
 
     def _item_changed(self, changed: QTableWidgetItem) -> None:
-        if self._updating or changed.column() != 0:
+        if self._updating or changed.row() != 0:
             return
         self.checkedKeyChanged.emit()
 
@@ -336,11 +377,14 @@ class MainWindow(QMainWindow):
         self.folder_path: Path | None = None
         self.available_files: list[Path] = []
         self.base_file_path: Path | None = None
+        self.external_base_path: Path | None = None
         self.validation_result: ValidationResult | None = None
+        self._last_validation_stamps: dict[str, FileStamp] = {}
         self._thread: QThread | None = None
         self._worker: BaseInspectionWorker | ValidationWorker | MergeWorker | None = None
         self._close_pending = False
         self._inspection_auto = False
+        self._header_manually_selected = False
         self._loading_ui = False
         self._build_ui()
         self._restore_settings()
@@ -365,8 +409,13 @@ class MainWindow(QMainWindow):
         self.btn_folder = QPushButton("폴더 선택...")
         self.btn_folder.clicked.connect(self.select_folder)
         folder_row.addWidget(self.btn_folder)
-        self.btn_refresh = QPushButton("새로 고침")
-        self.btn_refresh.setToolTip("현재 취합 폴더의 Excel 파일 목록을 다시 불러옵니다.")
+        self.btn_refresh = QPushButton()
+        self.btn_refresh.setIcon(QIcon(str(Path(__file__).resolve().parent / "refresh_icon.png")))
+        self.btn_refresh.setIconSize(QSize(16, 16))
+        self.btn_refresh.setFixedWidth(32)
+        self.btn_refresh.setFixedHeight(self.btn_folder.sizeHint().height())
+        self.btn_refresh.setToolTip("새로고침")
+        self.btn_refresh.setAccessibleName("새로고침")
         self.btn_refresh.clicked.connect(self.refresh_folder)
         folder_row.addWidget(self.btn_refresh)
         folder_row.addSpacing(4)
@@ -378,7 +427,8 @@ class MainWindow(QMainWindow):
         root.addLayout(folder_row)
 
         setup_box = QGroupBox("병합 설정")
-        setup_layout = QHBoxLayout(setup_box)
+        setup_layout = QVBoxLayout(setup_box)
+        setup_top_row = QHBoxLayout()
         setup_layout.setContentsMargins(8, 4, 8, 10)
         settings_column = QVBoxLayout()
         settings_column.setContentsMargins(0, 0, 0, 6)
@@ -386,7 +436,7 @@ class MainWindow(QMainWindow):
         mode_row.addWidget(QLabel("병합 방식"))
         self.radio_union = QRadioButton("상하로 합치기")
         self.radio_left = QRadioButton("좌우로 합치기")
-        self.radio_left.setChecked(True)
+        self.radio_union.setChecked(True)
         self.mode_group = QButtonGroup(self)
         self.mode_group.addButton(self.radio_union)
         self.mode_group.addButton(self.radio_left)
@@ -396,29 +446,30 @@ class MainWindow(QMainWindow):
         settings_column.addLayout(mode_row)
 
         source_row = QHBoxLayout()
-        source_row.addWidget(QLabel("원본 파일"))
-        self.base_combo = QComboBox()
+        source_row.setSpacing(10)
+        source_label = QLabel("원본 파일")
+        source_row.addWidget(source_label)
+        self.base_combo = BaseFileComboBox()
         self.base_combo.setMinimumWidth(240)
         self.base_combo.setMinimumContentsLength(20)
         self.base_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.base_combo.fileDropped.connect(self._set_base_from_drop)
         source_row.addWidget(self.base_combo, 1)
         settings_column.addLayout(source_row)
 
-        error_row = QHBoxLayout()
-        error_row.addWidget(QLabel("병합 규칙"))
-        # self.radio_all_normal = QRadioButton("모든 선택 파일이 정상일 때만 병합")
-        # self.radio_partial = QRadioButton("오류 파일은 제외하고 정상 파일만 병합")
-        self.radio_all_normal = QRadioButton("모두 정상일 때 병합")
-        self.radio_partial = QRadioButton("오류 파일 제외 후 병합")
-        self.radio_all_normal.setChecked(True)
-        self.error_group = QButtonGroup(self)
-        self.error_group.addButton(self.radio_all_normal)
-        self.error_group.addButton(self.radio_partial)
-        error_row.addWidget(self.radio_all_normal)
-        error_row.addWidget(self.radio_partial)
-        error_row.addStretch()
-        settings_column.addLayout(error_row)
-        setup_layout.addLayout(settings_column, 1)
+        result_row = QHBoxLayout()
+        result_row.addWidget(QLabel("병합 결과"))
+        self.radio_original = QRadioButton("원본파일에 추가")
+        self.radio_new = QRadioButton("새 파일에 생성")
+        self.radio_original.setChecked(True)
+        self.result_group = QButtonGroup(self)
+        self.result_group.addButton(self.radio_original)
+        self.result_group.addButton(self.radio_new)
+        result_row.addWidget(self.radio_original)
+        result_row.addWidget(self.radio_new)
+        result_row.addStretch()
+        settings_column.addLayout(result_row)
+        setup_top_row.addLayout(settings_column, 1)
 
         key_frame = QFrame()
         key_frame.setObjectName("keySelectionFrame")
@@ -438,32 +489,30 @@ class MainWindow(QMainWindow):
         self.header_combo = QComboBox()
         self.header_combo.addItems([f"{number}행" for number in range(1, 6)])
         key_controls_layout.addWidget(self.header_combo)
-        key_controls_layout.addSpacing(12)
-        self.key_label = QLabel("기준 항목")
-        key_controls_layout.addWidget(self.key_label)
-        key_area.addWidget(key_controls, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        self.key_list_frame = QFrame()
-        self.key_list_frame.setObjectName("keyListFrame")
-        self.key_list_frame.setFrameShape(QFrame.Shape.Box)
-        self.key_list_frame.setFrameShadow(QFrame.Shadow.Plain)
-        self.key_list_frame.setLineWidth(1)
-        self.key_list_frame.setStyleSheet(
-            "QFrame#keyListFrame { border: 1px solid #6f6f6f; }"
-            "QLabel#keyHintLabel { color: #555555; border: 0; }"
+        key_controls_layout.addSpacing(8)
+        key_controls_layout.addWidget(QLabel("마지막 데이터 행"))
+        self.last_data_row_value = QLabel("-")
+        self.last_data_row_value.setMinimumWidth(76)
+        self.last_data_row_value.setStyleSheet(
+            "background: white; border: 1px solid #8f8f8f; padding: 2px 6px;"
         )
-        key_list_layout = QVBoxLayout(self.key_list_frame)
-        key_list_layout.setContentsMargins(7, 4, 0, 4)
-        key_list_layout.setSpacing(3)
-        self.key_hint = QLabel("기준 항목을 확인하십시오.")
-        self.key_hint.setObjectName("keyHintLabel")
-        key_list_layout.addWidget(self.key_hint)
+        key_controls_layout.addWidget(self.last_data_row_value)
+        key_controls_layout.addStretch()
+        key_area.addWidget(key_controls, 1, Qt.AlignmentFlag.AlignVCenter)
+        setup_top_row.addWidget(key_frame, 1)
+        setup_layout.addLayout(setup_top_row)
+
+        key_row = QHBoxLayout()
+        key_row.setContentsMargins(0, 2, 0, 0)
+        key_row.setSpacing(10)
+        self.key_label = QLabel("기준 항목")
+        label_width = max(source_label.sizeHint().width(), self.key_label.sizeHint().width())
+        source_label.setFixedWidth(label_width)
+        self.key_label.setFixedWidth(label_width)
+        key_row.addWidget(self.key_label)
         self.key_table = KeyFieldTable()
-        key_list_layout.addWidget(self.key_table)
-        self.key_list_frame.setMinimumWidth(200)
-        self.key_list_frame.setMaximumWidth(206)
-        key_area.addWidget(self.key_list_frame)
-        setup_layout.addWidget(key_frame)
+        key_row.addWidget(self.key_table, 1)
+        setup_layout.addLayout(key_row)
         root.addWidget(setup_box)
 
         file_summary_row = QHBoxLayout()
@@ -562,8 +611,7 @@ class MainWindow(QMainWindow):
 
         self.radio_union.toggled.connect(self._configuration_changed)
         self.radio_left.toggled.connect(self._configuration_changed)
-        self.radio_all_normal.toggled.connect(self._configuration_changed)
-        self.radio_partial.toggled.connect(self._configuration_changed)
+        self.radio_original.toggled.connect(self._result_choice_changed)
         self.base_combo.currentIndexChanged.connect(self._base_changed)
         self.header_combo.currentIndexChanged.connect(self._header_changed)
         self.key_table.checkedKeyChanged.connect(self._configuration_changed)
@@ -579,10 +627,12 @@ class MainWindow(QMainWindow):
             self.resize(self.width(), 780)
             self.settings.setValue("window/log_height_780_applied", True)
         self._loading_ui = True
-        self.radio_left.setChecked(self.settings.value("merge/left_mode", True, type=bool))
-        self.radio_partial.setChecked(self.settings.value("merge/allow_partial", False, type=bool))
-        if not self.radio_partial.isChecked():
-            self.radio_all_normal.setChecked(True)
+        left_mode = self.settings.value("merge/left_mode", False, type=bool)
+        (self.radio_left if left_mode else self.radio_union).setChecked(True)
+        if self.settings.value("merge/in_place", True, type=bool):
+            self.radio_original.setChecked(True)
+        else:
+            self.radio_new.setChecked(True)
         self._loading_ui = False
         folder = self.settings.value("paths/input_folder", "", type=str)
         if folder and Path(folder).is_dir():
@@ -624,6 +674,14 @@ class MainWindow(QMainWindow):
             return
         self.log.clear()
         self.load_folder(preserve_base_selection=True)
+        if self.base_file_path:
+            self.last_data_row_value.setText("-")
+            self.key_table.set_headers([])
+            manual_header = self._header_manually_selected
+            self._start_base_inspection(
+                self.header_combo.currentIndex() + 1 if manual_header else None,
+                auto_detect=not manual_header,
+            )
 
     def open_folder(self) -> None:
         if self.folder_path is not None:
@@ -668,17 +726,26 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             QMessageBox.critical(self, "폴더 오류", str(exc))
             return
-        previous = self.base_file_path if preserve_base_selection else None
-        self.base_file_path = previous if previous in self.available_files else None
+        previous = self.base_file_path if preserve_base_selection or self.external_base_path else None
+        self.base_file_path = previous if previous in self.available_files or (
+            previous == self.external_base_path and previous is not None and previous.is_file()
+        ) else None
+        if self.base_file_path is None:
+            self.external_base_path = None
+            self._header_manually_selected = False
         self._loading_ui = True
         try:
             self.base_combo.clear()
             self.base_combo.addItem("원본 엑셀을 선택하세요.", None)
             for path in self.available_files:
                 self.base_combo.addItem(path.name, str(path))
+            if self.base_file_path and self.base_file_path not in self.available_files:
+                self.base_combo.addItem(str(self.base_file_path), str(self.base_file_path))
             selected = self.base_combo.findData(str(self.base_file_path)) if self.base_file_path else 0
             self.base_combo.setCurrentIndex(max(0, selected))
+            self.base_combo.setToolTip(str(self.base_file_path) if self.base_file_path else "")
             if self.base_file_path is None:
+                self.last_data_row_value.setText("-")
                 self.merge_description_label.clear()
                 self.merge_description_label.hide()
                 self.key_table.set_headers([])
@@ -696,11 +763,36 @@ class MainWindow(QMainWindow):
         self.file_model.set_records(paths)
         self._update_counts()
 
+    @Slot(str)
+    def _set_base_from_drop(self, file_path: str) -> None:
+        path = Path(file_path).resolve()
+        self._loading_ui = True
+        try:
+            if self.external_base_path and self.external_base_path != path:
+                previous_index = self.base_combo.findData(str(self.external_base_path))
+                if previous_index > 0:
+                    self.base_combo.removeItem(previous_index)
+            index = self.base_combo.findData(str(path))
+            if index < 0:
+                self.base_combo.addItem(str(path), str(path))
+                index = self.base_combo.count() - 1
+            self.base_combo.setCurrentIndex(index)
+        finally:
+            self._loading_ui = False
+        self._base_changed(index)
+
     def _base_changed(self, _index: int) -> None:
         if self._loading_ui:
             return
+        self._header_manually_selected = False
         data = self.base_combo.currentData()
-        self.base_file_path = Path(data) if data else None
+        self.base_file_path = Path(data).resolve() if data else None
+        self.external_base_path = (
+            self.base_file_path if self.base_file_path and self.base_file_path not in self.available_files
+            else None
+        )
+        self.base_combo.setToolTip(str(self.base_file_path) if self.base_file_path else "")
+        self.last_data_row_value.setText("-")
         self.key_table.set_headers([])
         if not self.base_file_path:
             self._refresh_file_records()
@@ -713,7 +805,9 @@ class MainWindow(QMainWindow):
     def _header_changed(self, _index: int) -> None:
         if self._loading_ui or not self.base_file_path:
             return
+        self._header_manually_selected = True
         self._invalidate_validation("헤더 행이 변경되었습니다.")
+        self.last_data_row_value.setText("-")
         self._start_base_inspection(
             self.header_combo.currentIndex() + 1, auto_detect=False
         )
@@ -749,6 +843,9 @@ class MainWindow(QMainWindow):
             return
         self._loading_ui = True
         try:
+            self.last_data_row_value.setText(
+                f"{inspection.last_data_row:,}행" if inspection.last_data_row is not None else "없음"
+            )
             if self._inspection_auto:
                 self.header_combo.setCurrentIndex(inspection.detected_header_row - 1)
                 self.key_table.set_headers(
@@ -788,6 +885,7 @@ class MainWindow(QMainWindow):
             finally:
                 self._loading_ui = False
             self._refresh_file_records()
+            self.last_data_row_value.setText("-")
             QMessageBox.critical(self, "원본 파일 오류", message)
         else:
             QMessageBox.warning(self, "헤더 행 오류", message)
@@ -798,8 +896,13 @@ class MainWindow(QMainWindow):
         self._update_mode_ui()
         self._update_counts()
         self.settings.setValue("merge/left_mode", self.radio_left.isChecked())
-        self.settings.setValue("merge/allow_partial", self.radio_partial.isChecked())
         self._invalidate_validation("병합 설정이 변경되었습니다.")
+
+    def _result_choice_changed(self, _checked=False) -> None:
+        if self._loading_ui:
+            return
+        self.settings.setValue("merge/in_place", self.radio_original.isChecked())
+        self._update_counts()
 
     def _selection_changed(self) -> None:
         self._update_counts()
@@ -809,7 +912,6 @@ class MainWindow(QMainWindow):
     def _update_mode_ui(self) -> None:
         left = self.radio_left.isChecked()
         self.key_label.setEnabled(left)
-        self.key_hint.setEnabled(left)
         self.key_table.setEnabled(left)
 
     def _update_counts(self) -> None:
@@ -823,9 +925,13 @@ class MainWindow(QMainWindow):
             self.merge_description_label.clear()
             return
         direction = "좌우" if self.radio_left.isChecked() else "아래 위"
-        self.merge_description_label.setText(
-            f"선택된 {selected_count:,}개 파일의 행들을 {direction}로 합쳐서 파일을 생성합니다."
+        destination = "원본 파일에 저장합니다" if self.radio_original.isChecked() else "새 파일로 생성합니다"
+        description = (
+            f"원본 파일과 선택된 {selected_count:,}개 파일의 행들을 아래 위로 합쳐 {destination}."
+            if self.radio_union.isChecked() else
+            f"선택된 {selected_count:,}개 파일의 행들을 {direction}로 합쳐 {destination}."
         )
+        self.merge_description_label.setText(description)
 
     def _invalidate_validation(self, reason: str = "") -> None:
         self.validation_result = None
@@ -847,7 +953,7 @@ class MainWindow(QMainWindow):
         if self.radio_left.isChecked() and not self.key_table.selected_keys():
             QMessageBox.warning(self, "확인", "기준 항목을 하나 이상 선택하십시오.")
             return
-        if self.radio_left.isChecked() and len(self.key_table.selected_keys()) == self.key_table.rowCount():
+        if self.radio_left.isChecked() and len(self.key_table.selected_keys()) == self.key_table.columnCount():
             QMessageBox.warning(self, "값 열 없음", "전체 열이 기준 항목입니다. 값을 입력할 열을 하나 이상 남기십시오.")
             return
         self.validation_result = None
@@ -866,6 +972,7 @@ class MainWindow(QMainWindow):
         if self._close_pending:
             return
         self.validation_result = result
+        self._last_validation_stamps = dict(result.stamps)
         self.file_model.apply_validation(result.file_results)
         self._log_issues(result.issues)
         self._log(f"선택 파일: {len(result.files):,}개")
@@ -877,34 +984,75 @@ class MainWindow(QMainWindow):
         self.btn_merge.setEnabled(self._can_merge(result))
         if not result.base_ok:
             QMessageBox.critical(self, "원본 파일 오류", "원본 파일 검증에 실패했습니다. 로그를 확인하십시오.")
+        elif result.error_paths:
+            QMessageBox.warning(self, "오류 파일 발견", "체크된 파일에 오류가 있어 병합할 수 없습니다.\n오류를 수정하거나 해당 파일의 체크를 해제한 뒤 다시 검증하십시오.")
         elif not result.normal_paths:
             QMessageBox.warning(self, "검증 실패", "정상으로 병합할 제출 파일이 없습니다.")
-        elif result.error_paths and self.radio_all_normal.isChecked():
-            QMessageBox.warning(self, "오류 파일 발견", "오류 파일이 있어 현재 정책으로는 병합할 수 없습니다.\n오류를 수정하거나 제외 정책을 선택한 뒤 다시 검증하십시오.")
         else:
             QMessageBox.information(self, "검증 완료", "파일검증이 완료되었습니다.")
 
     def _can_merge(self, result: ValidationResult) -> bool:
-        return bool(result.base_ok and result.normal_paths and (not result.error_paths or self.radio_partial.isChecked()))
+        return bool(result.base_ok and result.normal_paths and not result.error_paths)
+
+    def _validated_files_changed(self) -> bool:
+        tracked = [
+            path for path in [self.base_file_path, *self.file_model.checked_paths()]
+            if path is not None and str(path.resolve()) in self._last_validation_stamps
+        ]
+        try:
+            return any(
+                file_stamp(path) != self._last_validation_stamps[str(path.resolve())]
+                for path in tracked
+            )
+        except OSError:
+            return True
 
     def start_merge(self) -> None:
         result = self.validation_result
-        if result is None or not self._can_merge(result):
+        if result is None:
+            message = (FILE_CHANGED_REVALIDATION_MESSAGE if self._validated_files_changed()
+                       else "현재 설정으로 파일검증을 다시 실행하십시오.")
+            QMessageBox.warning(self, "재검증 필요", message)
+            return
+        if not self._can_merge(result):
             QMessageBox.warning(self, "재검증 필요", "현재 설정으로 파일검증을 다시 실행하십시오.")
             return
         if not self._validation_still_current(result):
             self._invalidate_validation("검증 후 파일이 변경되었습니다.")
-            QMessageBox.warning(self, "재검증 필요", "검증 후 원본 파일 또는 제출 파일이 변경되었습니다. 다시 검증하십시오.")
+            QMessageBox.warning(self, "재검증 필요", FILE_CHANGED_REVALIDATION_MESSAGE)
             return
         paths = result.normal_paths
-        if result.error_paths:
-            names = "\n".join(f"- {path.name}" for path in result.error_paths[:20])
-            answer = QMessageBox.question(self, "오류 파일 제외 확인", f"정상 파일 {len(paths):,}개만 병합하고 오류 파일 {len(result.error_paths):,}개를 제외하시겠습니까?\n\n{names}", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
-            if answer != QMessageBox.StandardButton.Yes:
+        output = result.base_path if self.radio_original.isChecked() else result_path_for(result.base_path)
+        already_merged = [
+            path.name for path in paths
+            if any(issue.item == "이미 병합한 파일" for issue in result.file_results[str(path.resolve())].issues)
+        ] if result.mode == "union" else []
+        if already_merged:
+            dialog = QMessageBox(self)
+            dialog.setIcon(QMessageBox.Icon.Warning)
+            dialog.setWindowTitle("이미 병합한 파일")
+            dialog.setText("원본 파일에 이미 병합한 파일이 포함되어 있습니다.")
+            names = "\n".join(f"• {name}" for name in already_merged[:10])
+            if len(already_merged) > 10:
+                names += f"\n• 외 {len(already_merged) - 10}개 파일"
+            dialog.setInformativeText(
+                f"{names}\n\n계속하면 기존 행을 갱신하거나 삭제하지 않고, "
+                "선택한 파일의 현재 행을 다시 추가합니다. 중복 행이 생길 수 있습니다."
+            )
+            proceed = dialog.addButton("그래도 병합", QMessageBox.ButtonRole.AcceptRole)
+            cancel = dialog.addButton("취소", QMessageBox.ButtonRole.RejectRole)
+            dialog.setDefaultButton(cancel)
+            dialog.setEscapeButton(cancel)
+            dialog.exec()
+            if dialog.clickedButton() != proceed:
+                self._log("이미 병합한 파일의 재병합을 취소했습니다.")
                 return
-        output = result_path_for(result.base_path)
-        if output.exists():
-            answer = QMessageBox.question(self, "결과 파일 덮어쓰기", f"기존 결과 파일을 덮어쓰시겠습니까?\n\n{output}", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            self._log(f"이미 병합한 파일 {len(already_merged):,}개의 재병합을 선택했습니다.")
+        if output.exists() and (output != result.base_path or not already_merged):
+            title = "원본 파일 갱신" if output == result.base_path else "결과 파일 덮어쓰기"
+            message = (f"병합 결과로 아래 경로의 원본 파일을 갱신하시겠습니까?\n\n{output}"
+                       if output == result.base_path else f"기존 결과 파일을 덮어쓰시겠습니까?\n\n{output}")
+            answer = QMessageBox.question(self, title, message, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
             if answer != QMessageBox.StandardButton.Yes:
                 return
         if not self._validation_still_current(result):
@@ -936,6 +1084,10 @@ class MainWindow(QMainWindow):
             self._log(f"기준값 변경: {summary.warning_count:,}셀")
         self._log(f"처리 시간: {summary.elapsed:.2f}초")
         self._log("===== 병합 종료 =====")
+        if summary.output_path == self.base_file_path:
+            if self.radio_union.isChecked():
+                self.last_data_row_value.setText(f"{self.header_combo.currentIndex() + 1 + summary.row_count:,}행")
+            self._invalidate_validation("원본 파일이 갱신되었습니다. 다시 검증하십시오.")
         dialog = QDialog(self)
         dialog.setWindowTitle("병합 완료")
         dialog.setMinimumWidth(440)
@@ -1014,7 +1166,7 @@ class MainWindow(QMainWindow):
             self.btn_cancel.setEnabled(False)
 
     def _set_busy(self, busy: bool) -> None:
-        widgets = (self.btn_folder, self.btn_refresh, self.base_combo, self.header_combo, self.key_table, self.radio_union, self.radio_left, self.radio_all_normal, self.radio_partial, self.table, self.btn_validate, self.btn_merge, self.btn_save_log)
+        widgets = (self.btn_folder, self.btn_refresh, self.base_combo, self.header_combo, self.key_table, self.radio_union, self.radio_left, self.radio_original, self.radio_new, self.table, self.btn_validate, self.btn_merge, self.btn_save_log)
         for widget in widgets:
             widget.setEnabled(not busy)
         self.btn_open_folder.setEnabled(not busy and self.folder_path is not None)
